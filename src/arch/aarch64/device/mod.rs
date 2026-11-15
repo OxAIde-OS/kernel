@@ -23,16 +23,21 @@ unsafe fn init_root_ic(fdt: &Fdt) {
             return;
         }
 
+        // The root node's interrupt-parent if it has one; otherwise (ZynqMP,
+        // where every device names its own) the controller without a parent.
         let root_irqc_phandle = fdt
             .find_node("/")
-            .unwrap()
-            .raw_property("interrupt-parent")
-            .unwrap()
-            .as_value::<u32>()
-            .unwrap();
-        let ic_idx = IRQ_CHIP
-            .phandle_to_ic_idx(PHandle::new(root_irqc_phandle))
-            .unwrap();
+            .and_then(|root| root.raw_property("interrupt-parent"))
+            .and_then(|prop| prop.as_value::<u32>().ok());
+        let ic_idx = match root_irqc_phandle {
+            Some(phandle) => IRQ_CHIP.phandle_to_ic_idx(PHandle::new(phandle)),
+            None => IRQ_CHIP
+                .irq_chip_list
+                .chips
+                .iter()
+                .position(|chip| chip.parents.is_empty()),
+        }
+        .expect("no root interrupt controller in the devicetree");
         info!("select {} as root ic", ic_idx);
         ROOT_IC_IDX.store(ic_idx, Ordering::Release);
         ROOT_IC_IDX_IS_SET.store(1, Ordering::Release);

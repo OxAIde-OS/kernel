@@ -31,12 +31,11 @@ pub(crate) fn ic_for_chip(fdt: &Fdt, node: &FdtNode) -> Option<usize> {
     if let Some(_) = node.raw_property("interrupts-extended") {
         error!("multi-parented device not supported");
         None
-    } else if let Some(irqc_phandle) = node
-        .raw_property("interrupt-parent")
-        .or(fdt.find_node("/").unwrap().raw_property("interrupt-parent"))
-        .and_then(|f| f.as_value::<u32>().ok())
-    {
-        unsafe { IRQ_CHIP.phandle_to_ic_idx(PHandle::new(irqc_phandle)) }
+    } else if let Some((irqc_phandle, _)) = crate::dtb::interrupt_parent_info(node) {
+        // Resolved per the DT spec (own interrupt-parent, else inherited
+        // from an ancestor); the root node need not have one (ZynqMP).
+        let _ = fdt;
+        unsafe { IRQ_CHIP.phandle_to_ic_idx(irqc_phandle) }
     } else {
         error!("no irq parent found");
         None
