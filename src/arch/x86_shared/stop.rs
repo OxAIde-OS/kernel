@@ -41,7 +41,9 @@ unsafe fn efi_reset() {
 
         // 0..16 GiB with 2 MiB pages: supervisor, writable, executable.
         const GIB: usize = 16;
+        println!("efi: building identity map");
         let Some(pdpt) = allocate_frame(true) else {
+            println!("efi: no frame for PDPT");
             return;
         };
         let pdpt_virt = RmmA::phys_to_virt(pdpt.base()).data() as *mut u64;
@@ -65,10 +67,12 @@ unsafe fn efi_reset() {
         .data() as *mut u64;
         pml4.write(pdpt.base().data() as u64 | 0x3);
         core::arch::asm!("mov cr3, {}", in(reg) cr3);
+        println!("efi: identity map active");
 
         // EFI_RUNTIME_SERVICES: 24-byte header, then 10 function pointers
         // before ResetSystem.
         let reset_ptr = core::ptr::read_volatile((rt + 24 + 10 * 8) as *const usize);
+        println!("efi: ResetSystem at {:#x}", reset_ptr);
         if reset_ptr == 0 {
             return;
         }
@@ -76,11 +80,14 @@ unsafe fn efi_reset() {
             core::mem::transmute(reset_ptr);
         // EfiResetCold
         reset_system(0, 0, 0, core::ptr::null());
+        println!("efi: ResetSystem returned");
     }
 }
 
 pub unsafe fn kreset() -> ! {
     unsafe {
+        crate::devices::graphical_debug::reenable();
+        println!("kreset: starting");
         info!("kreset");
 
         #[cfg(target_arch = "x86_64")]
@@ -105,6 +112,7 @@ pub unsafe fn kreset() -> ! {
             }
         }
 
+        println!("kreset: 8042 done, trying 0xCF9");
         // PCH/chipset reset control register (also what the SP3's FADT
         // RESET_REG names): 0x06 = full reset with CPU reset.
         {
@@ -120,6 +128,7 @@ pub unsafe fn kreset() -> ! {
             }
         }
 
+        println!("kreset: 0xCF9 had no effect, triple fault");
         emergency_reset();
     }
 }
@@ -196,6 +205,7 @@ fn userspace_acpi_shutdown(token: &mut CleanLockToken) {
 
 pub unsafe fn kstop(token: &mut CleanLockToken) -> ! {
     unsafe {
+        crate::devices::graphical_debug::reenable();
         info!("Running kstop()");
 
         userspace_acpi_shutdown(token);

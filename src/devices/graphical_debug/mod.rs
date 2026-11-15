@@ -9,6 +9,23 @@ pub static DEBUG_DISPLAY: Mutex<Option<DebugDisplay>> = Mutex::new(None);
 
 pub static FRAMEBUFFER: Mutex<(usize, usize, usize)> = Mutex::new((0, 0, 0));
 
+/// (virt, width, height, stride) of the boot framebuffer, kept so the debug
+/// display can be turned back on after userspace took over the screen.
+static PARAMS: Mutex<(usize, usize, usize, usize)> = Mutex::new((0, 0, 0, 0));
+
+/// Draw kernel output on the framebuffer again (used on reset/shutdown, when
+/// nothing else can show what the kernel is doing).
+pub fn reenable() {
+    let (virt, width, height, stride) = *PARAMS.lock();
+    if virt == 0 {
+        return;
+    }
+    let mut display = DEBUG_DISPLAY.lock();
+    if display.is_none() {
+        *display = Some(DebugDisplay::new(width, height, stride, virt as *mut u32));
+    }
+}
+
 #[allow(unused)]
 pub fn init(env: &[u8]) {
     println!("Starting graphical debug");
@@ -58,6 +75,7 @@ pub fn init(env: &[u8]) {
         width, height, stride, phys, virt
     );
 
+    *PARAMS.lock() = (virt, width, height, stride);
     let debug_display = DebugDisplay::new(width, height, stride, virt as *mut u32);
     *DEBUG_DISPLAY.lock() = Some(debug_display);
 }
