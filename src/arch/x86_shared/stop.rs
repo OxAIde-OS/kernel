@@ -26,6 +26,12 @@ pub fn init_efi(env: &[u8]) {
 /// `reboot=efi` there). Runtime services expect the identity mapping the
 /// bootloader gave them, so map low memory 1:1 into the lower half of the
 /// current address space first (we never return to it).
+/// Stand-in for gBS->LocateProtocol during ResetSystem (see efi_reset).
+#[cfg(target_arch = "x86_64")]
+extern "efiapi" fn efi_locate_protocol_stub(_guid: usize, _reg: usize, _iface: usize) -> usize {
+    0x8000_0000_0000_000E // EFI_NOT_FOUND
+}
+
 #[cfg(target_arch = "x86_64")]
 unsafe fn efi_reset() {
     use crate::memory::{allocate_frame, PhysicalAddress, RmmA, RmmArch};
@@ -57,6 +63,28 @@ unsafe fn efi_reset() {
                 pd_virt.add(i).write((((g * 512 + i) as u64) << 21) | 0x83);
             }
             pdpt_virt.add(g).write(pd.base().data() as u64 | 0x3);
+            if g == 0 {
+                // The SP3 firmware's ResetSystem calls
+                // gBS->LocateProtocol (`call [gBS+0x140]`) although gBS is
+                // NULL after ExitBootServices, then resets via GPIO setup and
+                // 0xCF9. Map virtual page 0 to a page whose +0x140 slot points
+                // to a stub returning EFI_NOT_FOUND, so it skips that call and
+                // finishes its own reset sequence. The rest of the first
+                // 2 MiB stays identity-mapped (4 KiB pages).
+                let (Some(pt), Some(fake)) = (allocate_frame(true), allocate_frame(true)) else {
+                    return;
+                };
+                let fake_virt = RmmA::phys_to_virt(fake.base()).data() as *mut u64;
+                fake_virt
+                    .add(0x140 / 8)
+                    .write(efi_locate_protocol_stub as usize as u64);
+                let pt_virt = RmmA::phys_to_virt(pt.base()).data() as *mut u64;
+                pt_virt.write(fake.base().data() as u64 | 0x3);
+                for i in 1..512usize {
+                    pt_virt.add(i).write(((i as u64) << 12) | 0x3);
+                }
+                pd_virt.write(pt.base().data() as u64 | 0x3);
+            }
         }
 
         // Use a private PML4: kernel half copied from the current one, lower
