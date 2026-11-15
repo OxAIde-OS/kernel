@@ -2,7 +2,7 @@ use core::ptr::{self, read_volatile, write_volatile};
 
 #[cfg(not(target_arch = "x86"))]
 use crate::memory::{RmmA, RmmArch};
-use crate::{find_one_sdt, memory::PhysicalAddress};
+use crate::memory::PhysicalAddress;
 
 use super::{sdt::Sdt, GenericAddressStructure, ACPI_TABLE};
 
@@ -24,7 +24,21 @@ pub struct Hpet {
 
 impl Hpet {
     pub fn init() {
-        let hpet = Hpet::new(find_one_sdt!("HPET"));
+        // Some firmware (e.g. Microsoft Surface Pro 3) publishes the same HPET
+        // block twice, with only the event-timer-block ID and minimum tick
+        // differing. find_one_sdt! rejected that ("2 HPET found, expected 1")
+        // and left the HPET unused, so the timer tick came from the PIT, which
+        // firmware may have disconnected via HPET legacy replacement. Use the
+        // first table, as other OSes do.
+        let sdts = super::find_sdt("HPET");
+        let Some(&first) = sdts.first() else {
+            println!("Unable to find HPET");
+            return;
+        };
+        if sdts.len() > 1 {
+            println!("{} HPET tables found, using the first", sdts.len());
+        }
+        let hpet = Hpet::new(first);
 
         if let Some(hpet) = hpet {
             debug!("  HPET: {:X}", hpet.hpet_number);
