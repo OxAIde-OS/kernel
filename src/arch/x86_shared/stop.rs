@@ -10,12 +10,38 @@ pub unsafe fn kreset() -> ! {
     unsafe {
         info!("kreset");
 
-        // 8042 reset
+        // 8042 reset, if there is an 8042. Machines without one (Surface
+        // Pro 3) read 0xFF from port 0x64, the input-buffer-full bit never
+        // clears, and waiting for it hung every reboot.
         {
-            println!("Reset with 8042");
             let mut port = Pio::<u8>::new(0x64);
-            while port.readf(2) {}
-            port.write(0xFE);
+            if port.read() != 0xFF {
+                println!("Reset with 8042");
+                let mut tries = 0u32;
+                while port.readf(2) && tries < 1_000_000 {
+                    tries += 1;
+                    core::hint::spin_loop();
+                }
+                port.write(0xFE);
+                for _ in 0..10_000_000u32 {
+                    core::hint::spin_loop();
+                }
+            }
+        }
+
+        // PCH/chipset reset control register (also what the SP3's FADT
+        // RESET_REG names): 0x06 = full reset with CPU reset.
+        {
+            println!("Reset with port 0xCF9");
+            let mut port = Pio::<u8>::new(0xCF9);
+            port.write(0x02);
+            for _ in 0..1_000u32 {
+                core::hint::spin_loop();
+            }
+            port.write(0x06);
+            for _ in 0..10_000_000u32 {
+                core::hint::spin_loop();
+            }
         }
 
         emergency_reset();
