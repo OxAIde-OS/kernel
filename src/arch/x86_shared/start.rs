@@ -89,6 +89,7 @@ unsafe extern "C" fn start(args_ptr: *const KernelArgs, stack_end: usize) -> ! {
 
         // Set up graphical debug
         graphical_debug::init(args.env());
+        crate::stop::init_efi(args.env());
 
         info!("Redox OS starting...");
         args.print();

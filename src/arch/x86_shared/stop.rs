@@ -6,9 +6,85 @@ use crate::{
     time,
 };
 
+/// Physical (= virtual, the bootloader identity-maps runtime services via
+/// SetVirtualAddressMap) address of the UEFI Runtime Services table, from the
+/// bootloader's `EFI_RUNTIME_SERVICES` env var. 0 if not booted with UEFI.
+static EFI_RUNTIME_SERVICES: core::sync::atomic::AtomicUsize =
+    core::sync::atomic::AtomicUsize::new(0);
+
+pub fn init_efi(env: &[u8]) {
+    for line in core::str::from_utf8(env).unwrap_or("").lines() {
+        if let Some(value) = line.strip_prefix("EFI_RUNTIME_SERVICES=") {
+            let addr = usize::from_str_radix(value, 16).unwrap_or(0);
+            EFI_RUNTIME_SERVICES.store(addr, core::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
+/// Reset through UEFI ResetSystem, as Linux does first on EFI machines. The
+/// Surface Pro 3 ignores the 8042, 0xCF9 and triple-fault resets (Linux needs
+/// `reboot=efi` there). Runtime services expect the identity mapping the
+/// bootloader gave them, so map low memory 1:1 into the lower half of the
+/// current address space first (we never return to it).
+#[cfg(target_arch = "x86_64")]
+unsafe fn efi_reset() {
+    use crate::memory::{allocate_frame, PhysicalAddress, RmmA, RmmArch};
+
+    let rt = EFI_RUNTIME_SERVICES.load(core::sync::atomic::Ordering::Relaxed);
+    if rt == 0 {
+        return;
+    }
+    println!("Reset with EFI ResetSystem (runtime services at {:#x})", rt);
+
+    unsafe {
+        core::arch::asm!("cli");
+
+        // 0..16 GiB with 2 MiB pages: supervisor, writable, executable.
+        const GIB: usize = 16;
+        let Some(pdpt) = allocate_frame(true) else {
+            return;
+        };
+        let pdpt_virt = RmmA::phys_to_virt(pdpt.base()).data() as *mut u64;
+        for g in 0..GIB {
+            let Some(pd) = allocate_frame(true) else {
+                return;
+            };
+            let pd_virt = RmmA::phys_to_virt(pd.base()).data() as *mut u64;
+            for i in 0..512usize {
+                // Present | Writable | Page Size (2 MiB)
+                pd_virt.add(i).write((((g * 512 + i) as u64) << 21) | 0x83);
+            }
+            pdpt_virt.add(g).write(pd.base().data() as u64 | 0x3);
+        }
+
+        let cr3: u64;
+        core::arch::asm!("mov {}, cr3", out(reg) cr3);
+        let pml4 = RmmA::phys_to_virt(PhysicalAddress::new(
+            (cr3 & 0x000F_FFFF_FFFF_F000) as usize,
+        ))
+        .data() as *mut u64;
+        pml4.write(pdpt.base().data() as u64 | 0x3);
+        core::arch::asm!("mov cr3, {}", in(reg) cr3);
+
+        // EFI_RUNTIME_SERVICES: 24-byte header, then 10 function pointers
+        // before ResetSystem.
+        let reset_ptr = core::ptr::read_volatile((rt + 24 + 10 * 8) as *const usize);
+        if reset_ptr == 0 {
+            return;
+        }
+        let reset_system: extern "efiapi" fn(u32, usize, usize, *const u8) =
+            core::mem::transmute(reset_ptr);
+        // EfiResetCold
+        reset_system(0, 0, 0, core::ptr::null());
+    }
+}
+
 pub unsafe fn kreset() -> ! {
     unsafe {
         info!("kreset");
+
+        #[cfg(target_arch = "x86_64")]
+        efi_reset();
 
         // 8042 reset, if there is an 8042. Machines without one (Surface
         // Pro 3) read 0xFF from port 0x64, the input-buffer-full bit never
