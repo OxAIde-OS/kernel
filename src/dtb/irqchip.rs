@@ -82,6 +82,10 @@ pub struct IrqDescItem {
     pub child_ic_idx: Option<usize>, //ic idx in irq chip list
     pub ic_irq: u32,                 //hwirq in ic
     pub used: bool,
+    /// Held open by a userspace driver through the irq scheme. Separate from
+    /// `used`, which the interrupt controllers set for every IRQ they map at
+    /// init: reusing `used` made every phandle IRQ open fail with EEXIST.
+    pub reserved: bool,
 }
 
 pub struct IrqDesc {
@@ -325,6 +329,15 @@ impl IrqChipCore {
                     if let Some(ic_idx) = desc.basic.child_ic_idx {
                         self.irq_chip_list.chips[ic_idx].ic.irq_handler(virq, token);
                     } else {
+                        // Userspace driver IRQ: mask the line and end the
+                        // interrupt now, as x86 does for level-triggered IOAPIC
+                        // lines; `acknowledge` (the driver's write to its irq
+                        // handle) unmasks it. Leaving the EOI to the driver
+                        // kept the GIC's running priority raised, which blocked
+                        // the timer, so the driver was never scheduled to ack:
+                        // the first PCI INTx (nvmed on QEMU virt) froze the system.
+                        self.irq_disable(virq);
+                        self.irq_eoi(virq);
                         irq_trigger(virq as u8, token);
                     }
                 }
@@ -364,7 +377,8 @@ impl IrqChipCore {
 
 pub unsafe fn acknowledge(irq: usize) {
     unsafe {
-        IRQ_CHIP.irq_eoi(irq as u32);
+        // The interrupt was ended in `trigger_virq`; unmask it again.
+        IRQ_CHIP.irq_enable(irq as u32);
     }
 }
 
@@ -376,6 +390,7 @@ const INIT_IRQ_DESC: IrqDesc = IrqDesc {
         ic_irq: 0,
         child_ic_idx: None,
         used: false,
+        reserved: false,
     },
     handler: INIT_HANDLER,
 };
@@ -409,13 +424,13 @@ pub fn register_irq(virq: u32, handler: Box<dyn InterruptHandler>) {
 
 #[inline]
 pub fn is_reserved(_cpu_id: LogicalCpuId, index: u8) -> bool {
-    unsafe { IRQ_CHIP.irq_desc[index as usize].basic.used }
+    unsafe { IRQ_CHIP.irq_desc[index as usize].basic.reserved }
 }
 
 #[inline]
 pub fn set_reserved(_cpu_id: LogicalCpuId, index: u8, reserved: bool) {
     unsafe {
-        IRQ_CHIP.irq_desc[index as usize].basic.used = reserved;
+        IRQ_CHIP.irq_desc[index as usize].basic.reserved = reserved;
         if reserved {
             IRQ_CHIP.irq_enable(index as u32);
         } else {

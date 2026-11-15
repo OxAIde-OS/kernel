@@ -358,21 +358,21 @@ impl GicDistIf {
 
     pub unsafe fn irq_enable(&mut self, irq: u32) {
         unsafe {
+            // Set/clear-enable registers: writing 1 acts on that IRQ only,
+            // 0 is ignored. (Writing back what was read acted on every
+            // enabled IRQ of the group: a disable masked them all.)
             let offset = GICD_ISENABLER + (4 * (irq / 32));
-            let shift = 1 << (irq % 32);
-            let mut val = self.read(offset);
-            val |= shift;
-            self.write(offset, val);
+            self.write(offset, 1 << (irq % 32));
         }
     }
 
     pub unsafe fn irq_disable(&mut self, irq: u32) {
         unsafe {
+            // Set/clear-enable registers: writing 1 acts on that IRQ only,
+            // 0 is ignored. (Writing back what was read acted on every
+            // enabled IRQ of the group: a disable masked them all.)
             let offset = GICD_ICENABLER + (4 * (irq / 32));
-            let shift = 1 << (irq % 32);
-            let mut val = self.read(offset);
-            val |= shift;
-            self.write(offset, val);
+            self.write(offset, 1 << (irq % 32));
         }
     }
 

@@ -24,14 +24,13 @@ unsafe fn dispatch() {
         && virq < 1024
     {
         unsafe { IRQ_CHIP.trigger_virq(virq as u32, &mut token) };
-    } else {
+    } else if hwirq < 1020 {
         println!("unexpected irq num {}", hwirq);
-        // IDs 1020..1023 are special/spurious GIC values and must not be
-        // written to EOIR because no interrupt was acknowledged.
-        if hwirq < 1020 {
-            irqchip::end_root(raw_iar);
-        }
+        irqchip::end_root(raw_iar);
     }
+    // IDs 1020..1023 are the GIC's spurious values (e.g. a level interrupt
+    // masked by `trigger_virq` after it was signalled): nothing was
+    // acknowledged, so there is nothing to end and nothing to report.
 }
 
 exception_stack!(irq_at_el0, |_stack| { unsafe { dispatch() } });
