@@ -3,7 +3,7 @@ use spin::Mutex;
 use syscall::MmioPtr;
 
 use crate::{
-    devices::{serial::SerialKind, uart_16550, uart_meson, uart_pl011},
+    devices::{serial::SerialKind, uart_16550, uart_cadence, uart_meson, uart_pl011},
     dtb::{diag_uart_params, diag_uart_range, Fdt, FdtNode},
     memory::{RmmA, RmmArch},
 };
@@ -91,6 +91,16 @@ pub unsafe fn init_early(dtb: &Fdt<'_>) {
                     }
                     Some(SerialKind::Ns16550u32(serial_port))
                 }
+            } else if compatible.compatible_with("xlnx,xuartps")
+                || compatible.compatible_with("cdns,uart-r1p12")
+                || compatible.compatible_with("cdns,uart-r1p8")
+            {
+                // Zynq / ZynqMP (Ultra96): the firmware set the baud rate.
+                let mut serial_port = uart_cadence::SerialPort::new(virt);
+                if !skip_init {
+                    serial_port.init();
+                }
+                Some(SerialKind::Cadence(serial_port))
             } else if compatible.compatible_with("snps,dw-apb-uart") {
                 //TODO: get actual register size from device tree
                 let mut serial_port = uart_16550::SerialPort::<MmioPtr<u32>>::new(virt);

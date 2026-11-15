@@ -3,7 +3,7 @@ use syscall::MmioPtr;
 use syscall::Pio;
 
 use crate::{
-    devices::{uart_16550, uart_meson, uart_pl011},
+    devices::{uart_16550, uart_cadence, uart_meson, uart_pl011},
     scheme::debug::{debug_input, debug_notify},
     sync::CleanLockToken,
 };
@@ -17,6 +17,7 @@ pub enum SerialKind {
     Ns16550u32(uart_16550::SerialPort<MmioPtr<u32>>),
     Meson(uart_meson::SerialPort),
     Pl011(uart_pl011::SerialPort),
+    Cadence(uart_cadence::SerialPort),
 }
 
 impl SerialKind {
@@ -40,6 +41,7 @@ impl SerialKind {
             Self::Ns16550u32(_) => {}
             Self::Meson(inner) => inner.enable_irq(),
             Self::Pl011(inner) => inner.enable_irq(),
+            Self::Cadence(inner) => inner.enable_irq(),
         }
     }
 
@@ -68,6 +70,7 @@ impl SerialKind {
             }
             Self::Meson(inner) => inner.receive(token),
             Self::Pl011(inner) => inner.receive(token),
+            Self::Cadence(inner) => inner.receive(token),
         }
     }
 
@@ -80,6 +83,7 @@ impl SerialKind {
             Self::Ns16550u32(inner) => inner.write(buf),
             Self::Meson(inner) => inner.write(buf),
             Self::Pl011(inner) => inner.write(buf),
+            Self::Cadence(inner) => inner.write(buf),
         }
     }
 }
