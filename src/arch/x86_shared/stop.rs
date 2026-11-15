@@ -59,14 +59,26 @@ unsafe fn efi_reset() {
             pdpt_virt.add(g).write(pd.base().data() as u64 | 0x3);
         }
 
+        // Use a private PML4: kernel half copied from the current one, lower
+        // half = the identity map. Patching the current process's PML4 made
+        // a firmware fault fatal (the dying process's address space teardown
+        // panicked on the identity entries: "frame 0x0 is reserved").
         let cr3: u64;
         core::arch::asm!("mov {}, cr3", out(reg) cr3);
-        let pml4 = RmmA::phys_to_virt(PhysicalAddress::new(
+        let cur_pml4 = RmmA::phys_to_virt(PhysicalAddress::new(
             (cr3 & 0x000F_FFFF_FFFF_F000) as usize,
         ))
-        .data() as *mut u64;
-        pml4.write(pdpt.base().data() as u64 | 0x3);
-        core::arch::asm!("mov cr3, {}", in(reg) cr3);
+        .data() as *const u64;
+        let Some(new_pml4) = allocate_frame(true) else {
+            println!("efi: no frame for PML4");
+            return;
+        };
+        let new_pml4_virt = RmmA::phys_to_virt(new_pml4.base()).data() as *mut u64;
+        for i in 256..512usize {
+            new_pml4_virt.add(i).write(cur_pml4.add(i).read());
+        }
+        new_pml4_virt.write(pdpt.base().data() as u64 | 0x3);
+        core::arch::asm!("mov cr3, {}", in(reg) new_pml4.base().data() as u64);
         println!("efi: identity map active");
 
         // EFI_RUNTIME_SERVICES: 24-byte header, then 10 function pointers
@@ -76,10 +88,33 @@ unsafe fn efi_reset() {
         if reset_ptr == 0 {
             return;
         }
-        let reset_system: extern "efiapi" fn(u32, usize, usize, *const u8) =
-            core::mem::transmute(reset_ptr);
-        // EfiResetCold
-        reset_system(0, 0, 0, core::ptr::null());
+        // On the SP3 the firmware took a #GP inside ResetSystem when called
+        // on the syscall stack. UEFI code may use SSE (movaps on the stack):
+        // call it on a 16-byte aligned stack of its own, with the 32-byte
+        // shadow space of the MS x64 ABI, and with CR0.TS clear.
+        #[repr(C, align(16))]
+        struct EfiStack([u8; 64 * 1024]);
+        static mut EFI_STACK: EfiStack = EfiStack([0; 64 * 1024]);
+        let top = (core::ptr::addr_of_mut!(EFI_STACK) as usize + 64 * 1024) & !0xF;
+        println!("efi: calling ResetSystem on stack {:#x}", top);
+        core::arch::asm!(
+            "clts",
+            "mov r12, rsp",
+            "mov rsp, {stack}",
+            "sub rsp, 32",
+            "call {f}",
+            "mov rsp, r12",
+            stack = in(reg) top,
+            f = in(reg) reset_ptr,
+            in("rcx") 0u64, // EfiResetCold
+            in("rdx") 0u64, // EFI_SUCCESS
+            in("r8") 0u64,  // no data
+            in("r9") 0u64,
+            out("r12") _,
+            clobber_abi("efiapi"),
+        );
+        // Back on our own address space for the fallbacks.
+        core::arch::asm!("mov cr3, {}", in(reg) cr3);
         println!("efi: ResetSystem returned");
     }
 }
