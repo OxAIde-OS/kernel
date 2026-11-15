@@ -134,7 +134,27 @@ impl IrqChipList {
                     }
                 }
 
-                if let Some(interrupts) = node.property::<Interrupts>() {
+                // Plain `interrupts`: the parent resolved per the DT spec (see
+                // `interrupt_parent_info`); the crate's parser panicked when the
+                // parent is inherited. A controller whose parent is itself (the
+                // GIC with its maintenance interrupt) is a root: no parent link.
+                if node.raw_property("interrupts").is_some() {
+                    if let Some((parent_phandle, cells)) = super::interrupt_parent_info(&node)
+                        && parent_phandle != phandle
+                    {
+                        debug!("interrupt-parent = 0x{:08x}", parent_phandle.as_u32());
+                        let mut idx = 0;
+                        while let Some(parent_interrupt) = super::legacy_interrupt(&node, cells, idx) {
+                            debug!("{:?}, ", parent_interrupt);
+                            item.parents.push(IrqConnection {
+                                parent_phandle,
+                                parent: 0,
+                                parent_interrupt: gate_interrupt_address(parent_interrupt),
+                            });
+                            idx += 1;
+                        }
+                    }
+                } else if let Some(interrupts) = node.property::<Interrupts>() {
                     match interrupts {
                         Interrupts::Legacy(interrupts) => {
                             let parent_phandle =

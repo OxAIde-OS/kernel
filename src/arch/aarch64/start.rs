@@ -46,6 +46,16 @@ extern "C" fn kstart() {
         ldr x9, =exception_vector_base
         msr vbar_el1, x9
 
+        // Don't trap FP/SIMD at EL1/EL0 (CPACR_EL1.FPEN = 0b11). Firmware
+        // entered at EL1 (edk2 on QEMU) leaves this enabled, but when the
+        // bootloader drops from EL2 itself (U-Boot, QEMU virtualization=on)
+        // CPACR_EL1 is at its reset value and the first fp_save traps.
+        // Secondary CPUs copy this value (cpu::boot).
+        mrs x9, cpacr_el1
+        orr x9, x9, #(3 << 20)
+        msr cpacr_el1, x9
+        isb
+
         mov lr, 0
         b {start}
 
