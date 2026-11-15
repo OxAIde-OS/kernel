@@ -376,8 +376,20 @@ pub fn register_dev_memory_ranges(dt: &Fdt) {
     if cfg!(target_arch = "aarch64") {
         // work around for qemu-arm64
         // dev mem: 128MB - 1GB, see https://github.com/qemu/qemu/blob/master/hw/arm/virt.c for details
-        let root_node = dt.root();
-        let is_qemu_virt = root_node.model().contains("linux,dummy-virt");
+        // Read `model`/`compatible` raw: `model` is optional (the Ultra96-V2's
+        // tree has none) and Root::model() panicked when it was missing.
+        let root_node = dt.find_node("/");
+        let has = |name: &str| {
+            root_node
+                .and_then(|node| node.raw_property(name))
+                .map(|prop| {
+                    prop.value
+                        .split(|&b| b == 0)
+                        .any(|entry| entry == b"linux,dummy-virt")
+                })
+                .unwrap_or(false)
+        };
+        let is_qemu_virt = has("compatible") || has("model");
 
         if is_qemu_virt {
             register_memory_region(0x08000000, 0x08000000, BootloaderMemoryKind::Device);
