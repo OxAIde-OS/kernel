@@ -332,6 +332,18 @@ fn schedule(
             }
         });
 
+        // Timers whose context was locked just now (try_read failed) are still
+        // in `timers`, a per-CPU scratch list cleared on the next pass. Put
+        // them back in the run queue, or the sleeping context is never woken:
+        // seen as Redox threads whose 1 ms nanosleep never returned (xhcid
+        // workers, which hung USB on the Surface Pro 3 and in QEMU).
+        if !timers.is_empty() {
+            let mut run_queue = percpu.switch_internals.run_queue.lock();
+            for timer in timers.drain(..) {
+                run_queue.timers.insert(timer);
+            }
+        }
+
         // Drain from percpu
         {
             let mut local_wake = percpu.switch_internals.local_wakeup_list.borrow_mut();
