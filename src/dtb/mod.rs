@@ -444,7 +444,41 @@ pub fn register_dev_memory_ranges(dt: &Fdt) {
             }
         }
     } else {
-        warn!("failed to find /soc in devicetree");
+        debug!("no /soc in devicetree");
+    }
+
+    // Other top-level buses: ZynqMP uses /axi, others /amba or /bus@...
+    // Register their direct children's translated `reg` ranges as device
+    // memory, like /soc above; otherwise e.g. the Ultra96's GIC (in /axi)
+    // is unmapped once the boot-time identity map is replaced.
+    // /reserved-memory also has `ranges` but describes RAM: skip it.
+    if let Some(root) = dt.find_node("/") {
+        for bus in root.children() {
+            let name = bus.name().name;
+            if name == "soc" || name == "reserved-memory" || bus.raw_property("ranges").is_none() {
+                continue;
+            }
+            for device in bus.children() {
+                let Some(reg) = device.reg() else {
+                    continue;
+                };
+                for entry in reg.iter::<usize, usize>() {
+                    let Ok(entry) = entry else {
+                        continue;
+                    };
+                    if let Some(mapped_addr) = translate_mmio_address(dt, &device, &entry) {
+                        debug!(
+                            "{} device {} 0x{:08x} len 0x{:08x}",
+                            name,
+                            device.name(),
+                            mapped_addr,
+                            entry.len
+                        );
+                        register_memory_region(mapped_addr, entry.len, BootloaderMemoryKind::Device);
+                    }
+                }
+            }
+        }
     }
 
     // The selected console may be below a nested bus whose own `reg` range
