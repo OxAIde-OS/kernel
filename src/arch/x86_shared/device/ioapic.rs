@@ -1,4 +1,8 @@
-use core::{cell::SyncUnsafeCell, fmt, ptr};
+use core::{
+    cell::SyncUnsafeCell,
+    fmt, ptr,
+    sync::atomic::{AtomicU32, Ordering},
+};
 
 use alloc::vec::Vec;
 use spin::Mutex;
@@ -6,8 +10,10 @@ use spin::Mutex;
 use super::{local_apic::ApicId, pic};
 use crate::{
     acpi::madt::{self, Madt, MadtEntry, MadtIntSrcOverride, MadtIoApic},
-    arch::{cpuid::cpuid, interrupt::irq},
+    arch::{cpuid::cpuid, idt, interrupt::irq},
+    cpu_set::LogicalCpuId,
     memory::{map_device_memory, PhysicalAddress},
+    syscall::error::{Error, Result, EBUSY, ENOENT, ENOSPC},
 };
 
 pub struct IoApicRegs {
@@ -45,14 +51,16 @@ impl IoApicRegs {
         self.read_reg(0x01)
     }
     pub fn read_ioredtbl(&mut self, idx: u8) -> u64 {
-        assert!(idx < 24);
+        // IOREDTBL n is at register 0x10 + 2n, so at most 120 entries (the SP3 has 40).
+        assert!(idx < 120);
         let lo = self.read_reg(0x10 + idx * 2);
         let hi = self.read_reg(0x10 + idx * 2 + 1);
 
         u64::from(lo) | (u64::from(hi) << 32)
     }
     pub fn write_ioredtbl(&mut self, idx: u8, value: u64) {
-        assert!(idx < 24);
+        // IOREDTBL n is at register 0x10 + 2n, so at most 120 entries (the SP3 has 40).
+        assert!(idx < 120);
 
         let lo = value as u32;
         let hi = (value >> 32) as u32;
@@ -297,15 +305,6 @@ pub unsafe fn init() {
                 // TODO: Parse MP tables too.
                 None => return,
             };
-            // FLAG_PCAT means a PC-AT dual-8259 is wired up. QEMU q35 sets it,
-            // and `pic::init` already uses that controller. Masking it here and
-            // taking the I/O APIC would change EOI for every IRQ on that machine.
-            // Cloud Hypervisor has no 8259 and leaves the flag clear.
-            if madt.flags & madt::FLAG_PCAT != 0 {
-                println!("PC-AT 8259 present, keeping PIC.");
-                return;
-            }
-
             // find all I/O APICs (usually one).
 
             for entry in madt.iter() {
@@ -314,6 +313,26 @@ pub unsafe fn init() {
                     MadtEntry::IntSrcOverride(src_override) => handle_src_override(src_override),
                     _ => (),
                 }
+            }
+            BSP_APIC_ID.store(bsp_apic_id.get(), Ordering::Relaxed);
+
+            // FLAG_PCAT means a PC-AT dual-8259 is wired up. QEMU q35 sets it,
+            // and `pic::init` already uses that controller. Masking it here and
+            // taking the I/O APIC would change EOI for every IRQ on that machine.
+            // Cloud Hypervisor has no 8259 and leaves the flag clear.
+            //
+            // The I/O APICs are still recorded: GSIs above 15 (PCI INTx, ACPI
+            // devices such as I2C HID) exist only there and are routed on demand
+            // by `route_gsi`, next to the 8259 handling IRQs 0-15.
+            if madt.flags & madt::FLAG_PCAT != 0 {
+                for apic in ioapics() {
+                    println!(
+                        "PC-AT 8259 present, keeping PIC; I/O APIC GSI {}-{} for routed GSIs.",
+                        apic.gsi_start,
+                        apic.gsi_start + u32::from(apic.count) - 1
+                    );
+                }
+                return;
             }
         }
 
@@ -417,6 +436,141 @@ fn find_ioapic(gsi: u32) -> Option<&'static IoApic> {
     ioapics()
         .iter()
         .find(|apic| gsi >= apic.gsi_start && gsi < apic.gsi_start + u32::from(apic.count))
+}
+
+/// Local APIC ID that routed GSIs are delivered to (the BSP, like the legacy IRQs).
+static BSP_APIC_ID: AtomicU32 = AtomicU32::new(0);
+
+/// IRQ number (vector - 32) -> routed GSI, for the interrupt path. 0 means not routed;
+/// otherwise bits 0..30 hold GSI + 1 and bit 31 is set for level-triggered lines.
+static ROUTE_OF_IRQ: [AtomicU32; 224] = [const { AtomicU32::new(0) }; 224];
+const ROUTE_LEVEL: u32 = 1 << 31;
+
+struct GsiRoute {
+    gsi: u32,
+    irq: u8,
+    level: bool,
+    active_low: bool,
+    users: usize,
+}
+static GSI_ROUTES: Mutex<Vec<GsiRoute>> = Mutex::new(Vec::new());
+
+/// The legacy IRQ (0-15) that `init` or the 8259 already handles for this GSI, if any.
+pub fn legacy_irq_for_gsi(gsi: u32) -> Option<u8> {
+    if let Some(over) = src_overrides().iter().find(|over| over.gsi == gsi) {
+        return Some(over.bus_irq);
+    }
+    // An identity-mapped ISA IRQ, unless an override moved that ISA IRQ elsewhere.
+    let irq = u8::try_from(gsi).ok().filter(|&irq| irq < 16)?;
+    if get_override(irq).is_some() {
+        return None;
+    }
+    Some(irq)
+}
+
+/// Route a GSI to a free vector on the BSP and return its IRQ number (vector - 32).
+/// Several openers of the same GSI share the route if they agree on trigger and polarity.
+pub fn route_gsi(gsi: u32, level: bool, active_low: bool) -> Result<u8> {
+    let mut routes = GSI_ROUTES.lock();
+    if let Some(route) = routes.iter_mut().find(|route| route.gsi == gsi) {
+        if route.level != level || route.active_low != active_low {
+            return Err(Error::new(EBUSY));
+        }
+        route.users += 1;
+        return Ok(route.irq);
+    }
+    let apic = find_ioapic(gsi).ok_or(Error::new(ENOENT))?;
+    let bsp = LogicalCpuId::BSP;
+    let irq = (16..224u16)
+        .map(|irq| irq as u8)
+        .find(|&irq| !idt::is_reserved(bsp, irq + 32))
+        .ok_or(Error::new(ENOSPC))?;
+    idt::set_reserved(bsp, irq + 32, true);
+    ROUTE_OF_IRQ[usize::from(irq)].store(
+        (gsi + 1) | if level { ROUTE_LEVEL } else { 0 },
+        Ordering::SeqCst,
+    );
+    apic.map(
+        (gsi - apic.gsi_start) as u8,
+        MapInfo {
+            dest: ApicId::new(BSP_APIC_ID.load(Ordering::Relaxed)),
+            dest_mode: DestinationMode::Physical,
+            delivery_mode: DeliveryMode::Fixed,
+            mask: false,
+            polarity: if active_low {
+                ApicPolarity::ActiveLow
+            } else {
+                ApicPolarity::ActiveHigh
+            },
+            trigger_mode: if level {
+                ApicTriggerMode::Level
+            } else {
+                ApicTriggerMode::Edge
+            },
+            vector: irq + 32,
+        },
+    );
+    info!(
+        "GSI {} ({}, active {}) routed to IRQ {} (vector {})",
+        gsi,
+        if level { "level" } else { "edge" },
+        if active_low { "low" } else { "high" },
+        irq,
+        irq + 32
+    );
+    routes.push(GsiRoute {
+        gsi,
+        irq,
+        level,
+        active_low,
+        users: 1,
+    });
+    Ok(irq)
+}
+
+/// Drop one user of a route made by `route_gsi`; the last one masks the line and frees the vector.
+pub fn unroute_gsi(irq: u8) {
+    let mut routes = GSI_ROUTES.lock();
+    let Some(pos) = routes.iter().position(|route| route.irq == irq) else {
+        return;
+    };
+    routes[pos].users -= 1;
+    if routes[pos].users > 0 {
+        return;
+    }
+    let route = routes.remove(pos);
+    if let Some(apic) = find_ioapic(route.gsi) {
+        apic.set_mask(route.gsi, true);
+    }
+    ROUTE_OF_IRQ[usize::from(irq)].store(0, Ordering::SeqCst);
+    idt::set_reserved(LogicalCpuId::BSP, irq + 32, false);
+}
+
+/// Interrupt path for IRQs 16 and up: a routed level-triggered GSI is masked until the
+/// IRQ scheme user acknowledges it, or it would fire again right after the EOI.
+pub fn mask_routed_level(irq: u8) {
+    let route = ROUTE_OF_IRQ
+        .get(usize::from(irq))
+        .map_or(0, |r| r.load(Ordering::Relaxed));
+    if route & ROUTE_LEVEL != 0 {
+        let gsi = (route & !ROUTE_LEVEL) - 1;
+        if let Some(apic) = find_ioapic(gsi) {
+            apic.set_mask(gsi, true);
+        }
+    }
+}
+
+/// Counterpart of `mask_routed_level`, called on acknowledge.
+pub fn unmask_routed_level(irq: u8) {
+    let route = ROUTE_OF_IRQ
+        .get(usize::from(irq))
+        .map_or(0, |r| r.load(Ordering::Relaxed));
+    if route & ROUTE_LEVEL != 0 {
+        let gsi = (route & !ROUTE_LEVEL) - 1;
+        if let Some(apic) = find_ioapic(gsi) {
+            apic.set_mask(gsi, false);
+        }
+    }
 }
 
 pub unsafe fn mask(irq: u8) {

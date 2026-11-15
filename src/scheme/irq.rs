@@ -83,6 +83,8 @@ enum Handle {
         ack: AtomicUsize,
         irq: u8,
         reservation: Option<IrqReservation>,
+        /// Opened as `gsi-N`: drop the I/O APIC route on close.
+        routed: bool,
     },
     Avail(LogicalCpuId),
     TopLevel,
@@ -154,6 +156,7 @@ impl IrqScheme {
                         ack: AtomicUsize::new(0),
                         irq: irq_number,
                         reservation: None,
+                        routed: false,
                     },
                     InternalFlags::empty(),
                 )
@@ -181,6 +184,7 @@ impl IrqScheme {
                         ack: AtomicUsize::new(0),
                         irq: irq_number,
                         reservation,
+                        routed: false,
                     },
                     InternalFlags::empty(),
                 )
@@ -188,6 +192,45 @@ impl IrqScheme {
                 return Err(Error::new(ENOENT));
             },
         )
+    }
+
+    /// `gsi-N[?opt,opt]`, opt one of `level`, `edge`, `low`, `high` (default: `level,low`,
+    /// as for PCI INTx and most ACPI device interrupts). GSIs that are legacy IRQs give the
+    /// legacy handle; others are routed through the I/O APIC to a free BSP vector, shared
+    /// with other openers that ask for the same trigger and polarity.
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    fn open_gsi(spec: &str) -> Result<(Handle, InternalFlags)> {
+        use crate::arch::device::ioapic;
+
+        let (num, opts) = spec.split_once('?').unwrap_or((spec, ""));
+        let gsi = u32::from_str(num).or(Err(Error::new(ENOENT)))?;
+        let (mut level, mut active_low) = (true, true);
+        for opt in opts.split(',').filter(|o| !o.is_empty()) {
+            match opt {
+                "level" => level = true,
+                "edge" => level = false,
+                "low" => active_low = true,
+                "high" => active_low = false,
+                _ => return Err(Error::new(EINVAL)),
+            }
+        }
+        let (irq, routed) = match ioapic::legacy_irq_for_gsi(gsi) {
+            Some(irq) => (irq, false),
+            None => (ioapic::route_gsi(gsi, level, active_low)?, true),
+        };
+        Ok((
+            Handle::Irq {
+                ack: AtomicUsize::new(0),
+                irq,
+                reservation: None,
+                routed,
+            },
+            InternalFlags::empty(),
+        ))
+    }
+    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+    fn open_gsi(_spec: &str) -> Result<(Handle, InternalFlags)> {
+        Err(Error::new(ENOENT))
     }
 
     #[cfg(dtb)]
@@ -234,6 +277,7 @@ impl IrqScheme {
                         ack: AtomicUsize::new(0),
                         irq: irq_number,
                         reservation,
+                        routed: false,
                     },
                     InternalFlags::empty(),
                 )
@@ -306,6 +350,8 @@ impl crate::scheme::KernelScheme for IrqScheme {
             (Handle::TopLevel, InternalFlags::POSITIONED)
         } else if path_str == "bsp" {
             (Handle::Bsp, InternalFlags::empty())
+        } else if let Some(gsi_str) = path_str.strip_prefix("gsi-") {
+            Self::open_gsi(gsi_str)?
         } else if let Some(path_str) = path_str.strip_prefix("cpu-") {
             let cpu_id = u8::from_str_radix(&path_str[..2], 16).or(Err(Error::new(ENOENT)))?;
             let path_str = path_str[2..].trim_end_matches('/');
@@ -350,6 +396,7 @@ impl crate::scheme::KernelScheme for IrqScheme {
                         ack: AtomicUsize::new(0),
                         irq: plain_irq_number,
                         reservation: None,
+                        routed: false,
                     },
                     InternalFlags::empty(),
                 )
@@ -471,6 +518,13 @@ impl crate::scheme::KernelScheme for IrqScheme {
         } = handle
         {
             set_reserved(reservation.cpu_id, reservation.index, false);
+        }
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        if let Handle::Irq {
+            irq, routed: true, ..
+        } = handle
+        {
+            crate::arch::device::ioapic::unroute_gsi(irq);
         }
         Ok(())
     }

@@ -108,6 +108,10 @@ pub unsafe fn acknowledge(irq: usize) {
                 }
             }
         }
+        // GSIs routed through the scheme (`gsi-N`) are I/O APIC lines in either mode.
+        if (16..224).contains(&irq) {
+            ioapic::unmask_routed_level(irq as u8);
+        }
     }
 }
 
@@ -358,7 +362,11 @@ interrupt_error!(generic_irq, |_stack, code| {
     // The reason why 128 is subtracted and added from the code, is that PUSH imm8 sign-extends the
     // value, and the longer PUSH imm32 would make the generic_interrupts table twice as large
     // (containing lots of useless NOPs).
-    irq_trigger((code as i32).wrapping_add(128) as u8, &mut token);
+    let irq = (code as i32).wrapping_add(128) as u8;
+    // A routed level-triggered GSI stays asserted until the driver services the device:
+    // mask it before the EOI, `acknowledge` unmasks it. MSI and edge lines are untouched.
+    ioapic::mask_routed_level(irq);
+    irq_trigger(irq, &mut token);
 
     unsafe { lapic_eoi() };
 });
