@@ -53,6 +53,31 @@ impl Arch for AArch64Arch {
         }
     }
 
+    /// ld.so and exec write code with data stores (RW mapping, then
+    /// mprotect to R+X). Cortex-A53/A72 instruction fetch is not coherent
+    /// with the data caches, so without this the CPU can run stale bytes:
+    /// on the Ultra96-V2 dynamically linked programs died with BRK/abort
+    /// in freshly loaded library code. QEMU does not model caches.
+    unsafe fn sync_icache(phys: PhysicalAddress, size: usize) {
+        unsafe {
+            let ctr: usize;
+            asm!("mrs {}, ctr_el0", out(reg) ctr);
+            // DminLine: log2 of words in the smallest D-cache line
+            let line = 4usize << ((ctr >> 16) & 0xF);
+            let start = Self::phys_to_virt(phys).data() & !(line - 1);
+            let end = Self::phys_to_virt(phys).data() + size;
+            let mut addr = start;
+            while addr < end {
+                asm!("dc cvau, {}", in(reg) addr);
+                addr += line;
+            }
+            // Inner-shareable: other CPUs drop stale lines too. The I-cache is
+            // VIPT and the linear-map alias differs from the user VA, so
+            // invalidate all rather than by address.
+            asm!("dsb ish", "ic ialluis", "dsb ish", "isb");
+        }
+    }
+
     #[inline(always)]
     fn invalidate_all() {
         unsafe {

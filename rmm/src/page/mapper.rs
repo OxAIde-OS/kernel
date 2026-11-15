@@ -99,6 +99,9 @@ impl<A: Arch, F> PageMapper<A, F> {
                 // TODO: check this can't break alignment for large/huge pages
                 let new_entry = PageEntry::new(new_phys.data(), new_flags.data());
                 p1.set_entry(i, new_entry);
+                if new_flags.has_execute() {
+                    A::sync_icache(new_phys, A::PAGE_SIZE);
+                }
                 Some((old_flags, old_phys, PageFlush::new(virt)))
             })
             .flatten()
@@ -202,6 +205,10 @@ impl<A: Arch, F: FrameAllocator> PageMapper<A, F> {
                 if table.level() == usize::from(requested_level) {
                     //TODO: check for overwriting entry
                     table.set_entry(i, entry);
+                    if flags.has_execute() {
+                        let size = A::PAGE_SIZE << (usize::from(requested_level) * A::PAGE_ENTRY_SHIFT);
+                        A::sync_icache(phys, size);
+                    }
                     return Some(PageFlush::new(virt));
                 }
 

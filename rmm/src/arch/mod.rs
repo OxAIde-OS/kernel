@@ -87,6 +87,15 @@ pub trait Arch: Clone + Copy {
     fn invalidate(address: VirtualAddress);
     fn invalidate_all();
 
+    /// Called after a page table entry with execute permission was written
+    /// for `size` bytes of physical memory at `phys`: make instructions that
+    /// were written there through the data side visible to instruction
+    /// fetch. Nothing to do where instruction and data caches are coherent
+    /// (x86); AArch64 must clean the data cache to the PoU and invalidate
+    /// the instruction cache.
+    #[inline(always)]
+    unsafe fn sync_icache(_phys: PhysicalAddress, _size: usize) {}
+
     fn table(table_kind: TableKind) -> PhysicalAddress;
     unsafe fn set_table(table_kind: TableKind, address: PhysicalAddress);
 
