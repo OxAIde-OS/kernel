@@ -594,7 +594,51 @@ pub fn interrupt_parent<'a>(fdt: &Fdt<'a>, node: FdtNode<'a>) -> Option<FdtNode<
 }
 
 #[cfg(dtb)]
+fn raw_u32(node: &FdtNode, name: &str) -> Option<u32> {
+    let bytes: [u8; 4] = node.raw_property(name)?.value.try_into().ok()?;
+    Some(u32::from_be_bytes(bytes))
+}
+
+/// `#interrupt-cells` of a node's interrupt parent, found the way the
+/// devicetree spec says: the node's own `interrupt-parent`, else the first
+/// ancestor that is an interrupt controller or names an `interrupt-parent`.
+/// (The fdt crate only looks at the direct parent, so a node such as QEMU
+/// virt's `/timer`, whose interrupt parent is inherited from `/`, made its
+/// `Interrupts` parser panic with MissingRequiredProperty.)
+#[cfg(dtb)]
+fn interrupt_parent_cells(node: &FdtNode) -> Option<usize> {
+    let fdt = global_dtb()?.ok()?;
+    let mut cur = node.clone();
+    let mut first = true;
+    loop {
+        if !first && cur.raw_property("interrupt-controller").is_some() {
+            return raw_u32(&cur, "#interrupt-cells").map(|c| c as usize);
+        }
+        if let Some(phandle) = raw_u32(&cur, "interrupt-parent") {
+            let parent = fdt.root().resolve_phandle(PHandle::new(phandle))?;
+            let bytes: [u8; 4] = parent.raw_property("#interrupt-cells")?.value.try_into().ok()?;
+            return Some(u32::from_be_bytes(bytes) as usize);
+        }
+        first = false;
+        cur = cur.parent()?;
+    }
+}
+
+#[cfg(dtb)]
 pub fn get_interrupt(node: &FdtNode, idx: usize) -> Option<IrqCell> {
+    // Plain `interrupts`: decode it here with a correctly resolved parent.
+    if let Some(prop) = node.raw_property("interrupts") {
+        let cells = interrupt_parent_cells(node)?;
+        let width = cells.checked_mul(4)?;
+        let spec = prop.value.get(idx.checked_mul(width)?..)?.get(..width)?;
+        let cell = |i: usize| u32::from_be_bytes(spec[i * 4..i * 4 + 4].try_into().unwrap());
+        return match cells {
+            1 => Some(IrqCell::L1(cell(0))),
+            2 => Some(IrqCell::L2(cell(0), cell(1))),
+            3 => Some(IrqCell::L3(cell(0), cell(1), cell(2))),
+            _ => None,
+        };
+    }
     let interrupts = node.property::<Interrupts>()?;
     match interrupts {
         Interrupts::Legacy(interrupts) => interrupts
