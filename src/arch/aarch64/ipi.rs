@@ -51,13 +51,14 @@ pub fn ipi_single(kind: IpiKind, target: &PercpuBlock) {
 }
 
 pub(crate) fn handle(hwirq: u32, raw_iar: u32) -> bool {
+    let mut preempt = false;
     let handled = match hwirq {
         x if x == IpiKind::Wakeup as u32 => {
             // Cross-CPU scheduler wakeups are queued per CPU. Drain this CPU's
             // queue before completing the SGI, otherwise contexts assigned to
             // this CPU can remain blocked indefinitely.
             let mut token = unsafe { CleanLockToken::new() };
-            drain_ipi_context_wakeups(&mut token);
+            preempt = drain_ipi_context_wakeups(&mut token);
             true
         }
         x if x == IpiKind::Tlb as u32 => {
@@ -70,6 +71,13 @@ pub(crate) fn handle(hwirq: u32, raw_iar: u32) -> bool {
 
     if handled {
         crate::arch::device::irqchip::end_root(raw_iar);
+    }
+    // Wakeup preemption: let the scheduler choose between the woken
+    // context(s) and the current one now, like the timer tick does (after
+    // the EOI: the next context may resume on another CPU).
+    if preempt {
+        let mut token = unsafe { CleanLockToken::new() };
+        crate::context::switch::switch(&mut token);
     }
     handled
 }
