@@ -223,8 +223,16 @@ pub fn allocate_p2frame_complex(
 
     if must_be_zero {
         unsafe {
-            (RmmA::phys_to_virt(frame.base()).data() as *mut u8)
-                .write_bytes(0, PAGE_SIZE << min_order);
+            let virt = RmmA::phys_to_virt(frame.base()).data();
+            (virt as *mut u8).write_bytes(0, PAGE_SIZE << min_order);
+            // The zeros were written through the cacheable linear map. If
+            // the frame is then mapped uncacheable (DMA buffers, `zeroed@uc`)
+            // the dirty lines can be evicted later and overwrite what the
+            // device or the uncached mapping wrote: on the Ultra96-V2 the
+            // xHC read xhcid's event ring segment table as zeros. Push the
+            // zeros to RAM and drop the lines.
+            #[cfg(target_arch = "aarch64")]
+            clean_invalidate_dcache(virt, PAGE_SIZE << min_order);
         }
     }
 
@@ -1522,5 +1530,24 @@ unsafe impl FrameAllocator for TheFrameAllocator {
             FrameCount::new(used_frames()),
             FrameCount::new(total_frames()),
         )
+    }
+}
+
+/// Clean and invalidate the data cache to the point of coherency for a
+/// range of the kernel's linear map (AArch64).
+#[cfg(target_arch = "aarch64")]
+pub unsafe fn clean_invalidate_dcache(virt: usize, len: usize) {
+    unsafe {
+        let ctr: usize;
+        core::arch::asm!("mrs {}, ctr_el0", out(reg) ctr);
+        // DminLine: log2 of words in the smallest D-cache line
+        let line = 4usize << ((ctr >> 16) & 0xF);
+        let mut addr = virt & !(line - 1);
+        let end = virt + len;
+        while addr < end {
+            core::arch::asm!("dc civac, {}", in(reg) addr);
+            addr += line;
+        }
+        core::arch::asm!("dsb sy");
     }
 }
