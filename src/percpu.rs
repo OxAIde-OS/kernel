@@ -130,6 +130,15 @@ pub fn shootdown_tlb_ipi(target: Option<LogicalCpuId>) {
 }
 impl PercpuBlock {
     pub fn maybe_handle_tlb_shootdown(&self) {
+        // Plain load first. This runs in tight spin loops; an unconditional
+        // swap is a load/store-exclusive pair on CPUs without LSE atomics
+        // (Cortex-A53), and a sender doing its own swap on the same byte from
+        // another core then never got its store-exclusive through: the two
+        // cleared each other's reservation forever (Ultra96-V2: all four CPUs
+        // stuck in TLB shootdown under network load).
+        if !self.wants_tlb_shootdown.load(Ordering::Relaxed) {
+            return;
+        }
         #[expect(clippy::bool_comparison)]
         if self.wants_tlb_shootdown.swap(false, Ordering::Relaxed) == false {
             return;
