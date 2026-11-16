@@ -41,7 +41,9 @@ impl<T> WaitQueue<T> {
                     // SAFETY: Uses wait_inner because this inner is L2. It's guaranteed there's no other
                     // lock held at this point because clean token is provided from caller.
                     if !self.condition.wait_inner(inner, reason, &mut token) {
-                        return Err(Error::new(EINTR));
+                        // Interrupted: handled after the loop, where the
+                        // caller's lock token is available again.
+                        break;
                     }
                     continue;
                 } else if buf.is_empty() {
@@ -70,6 +72,14 @@ impl<T> WaitQueue<T> {
 
             return Ok(bytes_copied);
         }
+        // send() wakes one waiter. If that was us and a signal interrupted
+        // us at the same time, hand the wake-up on so the queued item isn't
+        // left with every other receiver asleep.
+        let pending = !self.inner.lock(token.token()).is_empty();
+        if pending {
+            self.condition.notify_one_locked(token.token().downgrade());
+        }
+        Err(Error::new(EINTR))
     }
 
     pub fn send(&self, value: T, token: &mut CleanLockToken) -> usize {
@@ -82,7 +92,10 @@ impl<T> WaitQueue<T> {
             inner.push_back(value);
             inner.len()
         };
-        self.condition.notify_locked(token);
+        // One item, one receiver: waking every blocked reader (e.g. xhcid's
+        // 32 scheme workers) made all but one find the queue empty and block
+        // again, per message: ~2.8 ms CPU per USB transfer on the Ultra96.
+        self.condition.notify_one_locked(token);
         len
     }
 }
