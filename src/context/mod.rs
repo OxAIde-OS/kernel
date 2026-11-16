@@ -12,7 +12,7 @@ use crate::{
     context::memory::AddrSpaceWrapper,
     cpu_set::{LogicalCpuId, LogicalCpuSet},
     cpu_stats::{CpuState, CpuStatsData},
-    ipi::{ipi, IpiKind, IpiTarget},
+    ipi::IpiKind,
     memory::{RmmA, RmmArch, TableKind},
     percpu::{self, get_percpu_block, PercpuBlock},
     sync::{
@@ -182,7 +182,8 @@ pub fn wakeup_context(
             .ipi_context_wakeup_list
             .lock(token.token())
             .push(weak);
-        ipi(IpiKind::Wakeup, IpiTarget::Other);
+        // Only the CPU that owns the context needs to look at its list.
+        crate::ipi::ipi_single(IpiKind::Wakeup, percpu);
         return;
     }
 

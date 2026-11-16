@@ -10,6 +10,14 @@ use crate::{
 };
 use syscall::{Error, Result, EINVAL, ENODEV};
 
+/// Counter ticks per scheduler tick. The scheduler's accounting assumes
+/// `NANOS_PER_TICK` (2.25 ms, the x86 rate); aarch64 used 100 Hz, so a time
+/// slice (TICK_INTERVAL ticks) was 30 ms instead of 6.75 ms and a context
+/// woken on a busy CPU could wait that long.
+fn tick_reload(clk_freq: u32) -> u32 {
+    (u64::from(clk_freq) * crate::context::switch::NANOS_PER_TICK as u64 / 1_000_000_000) as u32
+}
+
 bitflags! {
     struct TimerCtrlFlags: u32 {
         const ENABLE = 1 << 0;
@@ -76,7 +84,7 @@ pub unsafe fn init(fdt: &Fdt<'_>) {
     let config = TimerConfig {
         use_virtual,
         clk_freq,
-        reload_count: clk_freq / 100,
+        reload_count: tick_reload(clk_freq),
         hwirq: desc.basic.ic_irq,
         virq: virq as u32,
     };
@@ -111,7 +119,7 @@ pub unsafe fn init_acpi(non_secure_physical_gsiv: u32, virtual_gsiv: u32) {
     } else {
         non_secure_physical_gsiv
     };
-    let reload_count = clk_freq / 100;
+    let reload_count = tick_reload(clk_freq);
     if reload_count == 0 {
         error!("architected timer frequency is too low");
         return;

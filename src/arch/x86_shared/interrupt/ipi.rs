@@ -7,8 +7,13 @@ use crate::{
 
 interrupt!(wakeup, || {
     let mut token = unsafe { CleanLockToken::new() };
-    drain_ipi_context_wakeups(&mut token);
+    let woken = drain_ipi_context_wakeups(&mut token);
     unsafe { the_local_apic().eoi() };
+    // Wakeup preemption, as in the `switch` IPI: let the scheduler choose
+    // between the woken context(s) and the current one now.
+    if woken {
+        let _ = context::switch(&mut token);
+    }
 });
 
 interrupt!(tlb, || {

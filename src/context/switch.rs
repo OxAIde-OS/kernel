@@ -150,18 +150,22 @@ pub unsafe extern "C" fn switch_finish_hook() {
 
 /// Drains the cross_cpu_wakeup_list into local_wakeup_list.
 /// This is called from the ipi handler.
-pub fn drain_ipi_context_wakeups(token: &mut CleanLockToken) {
+///
+/// Returns whether any context was woken, so the caller can switch right away
+/// (wakeup preemption) instead of leaving it until this CPU's next tick.
+pub fn drain_ipi_context_wakeups(token: &mut CleanLockToken) -> bool {
     let percpu = PercpuBlock::current();
     let mut cross_cpu_wake = percpu
         .switch_internals
         .ipi_context_wakeup_list
         .lock(token.token());
     if cross_cpu_wake.is_empty() {
-        return;
+        return false;
     }
 
     let mut local_wake = percpu.switch_internals.local_wakeup_list.borrow_mut();
     local_wake.extend(cross_cpu_wake.drain(..));
+    true
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
