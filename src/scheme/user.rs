@@ -46,6 +46,10 @@ pub struct UserInner {
 
     // TODO: custom packed radix tree data structure
     states: Mutex<L1, Slab<State>>,
+
+    /// The scheme's socket was closed (its daemon exited): calls fail with
+    /// ENODEV instead of waiting for a response that will never come.
+    dead: core::sync::atomic::AtomicBool,
 }
 
 enum State {
@@ -179,6 +183,59 @@ impl UserInner {
             context,
             todo: WaitQueue::new(),
             states: Mutex::new(Slab::with_capacity(32)),
+            dead: core::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    /// The scheme's socket is closed: fail every call still waiting for a
+    /// response with ENODEV and wake its caller, and refuse new calls.
+    /// Without this, a process that was in a call when the daemon died
+    /// (e.g. netstack writing to a USB network adapter that was unplugged)
+    /// blocks forever, and with it everything that talks to that process.
+    pub fn fail_pending(&self, token: &mut CleanLockToken) {
+        self.dead
+            .store(true, core::sync::atomic::Ordering::SeqCst);
+        let mut to_close: Vec<FileDescription> = Vec::new();
+        {
+            let mut states_lock = self.states.lock(token.token());
+            let (states, mut lock_token) = states_lock.token_split();
+            let waiting: Vec<usize> = states
+                .iter()
+                .filter(|(_, state)| matches!(state, State::Waiting { .. }))
+                .map(|(tag, _)| tag)
+                .collect();
+            for tag in waiting {
+                let Some(o) = states.get_mut(tag) else {
+                    continue;
+                };
+                let State::Waiting { context, fds, .. } = mem::replace(o, State::Placeholder)
+                else {
+                    continue;
+                };
+                // The memory the daemon was to release belongs to its own,
+                // dying address space: nothing to unmap here.
+                to_close.extend(
+                    fds.into_iter()
+                        .filter_map(|f| Arc::try_unwrap(f).ok())
+                        .map(RwLock::into_inner),
+                );
+                match context.upgrade() {
+                    Some(context) => {
+                        *o = State::Responded(Response::Regular(
+                            Err(Error::new(ENODEV)),
+                            0,
+                            false,
+                        ));
+                        unblock_context(&context, &mut lock_token.token().downgrade());
+                    }
+                    None => {
+                        states.remove(tag);
+                    }
+                }
+            }
+        }
+        for fd in to_close {
+            let _ = fd.try_close(token);
         }
     }
 
@@ -230,13 +287,26 @@ impl UserInner {
         token: &mut CleanLockToken,
         allow_direct_switch: bool,
     ) -> Result<Response> {
+        if self.dead.load(core::sync::atomic::Ordering::SeqCst) {
+            self.states.lock(token.token()).try_remove(sqe.tag as usize);
+            return Err(Error::new(ENODEV));
+        }
         {
             let current_context = context::current();
             current_context
                 .write(token.token())
                 .block("UserInner::call");
             {
-                let mut states = self.states.lock(token.token());
+                let mut states_lock = self.states.lock(token.token());
+                let (states, mut lock_token) = states_lock.token_split();
+                // Checked under the states lock, which fail_pending takes
+                // after setting `dead`: either it sees this waiter, or this
+                // sees `dead`.
+                if self.dead.load(core::sync::atomic::Ordering::SeqCst) {
+                    states.remove(sqe.tag as usize);
+                    unblock_context(&current_context, &mut lock_token.token().downgrade());
+                    return Err(Error::new(ENODEV));
+                }
                 states[sqe.tag as usize] = State::Waiting {
                     context: Arc::downgrade(&current_context),
                     fds,
