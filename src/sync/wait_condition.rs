@@ -39,6 +39,23 @@ impl WaitCondition {
         len
     }
 
+    /// Wake one waiter (for queues where any one receiver can take the
+    /// item). Skips waiters that are gone or no longer blocked (e.g. already
+    /// woken by a signal), so the wake-up isn't lost on them.
+    pub fn notify_one_locked(&self, token: LockToken<'_, L1>) -> usize {
+        let mut contexts = self.contexts.lock(token);
+        let (contexts, mut token) = contexts.token_split();
+        while !contexts.is_empty() {
+            let context_weak = contexts.remove(0);
+            if let Some(context_ref) = context_weak.upgrade() {
+                if unblock_context(&context_ref, &mut token.token()) {
+                    return 1;
+                }
+            }
+        }
+        0
+    }
+
     // Notify as though a signal woke the waiters
     pub unsafe fn notify_signal(&self, token: LockToken<'_, L1>) -> usize {
         let mut contexts = self.contexts.lock(token);
