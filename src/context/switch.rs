@@ -1123,7 +1123,16 @@ pub fn direct_switch_to(
     let was_idle = prev_context_ptr
         == Arc::as_ptr(percpu.switch_internals.idle_ctxt.borrow().as_ref().unwrap());
 
-    let mut next_context_guard = unsafe { next_context.write_arc() };
+    // Try, don't wait: we hold the previous context's write lock, and the
+    // target may be held by a CPU switching away from it that in turn waits
+    // for ours (switch_inner read-locks candidate contexts). That deadlocked
+    // the Ultra96 (CPU A in direct_switch_to on the scheme handler, CPU B in
+    // switch_inner from that handler, a third CPU's TLB shootdown stalled).
+    // A busy target means direct switching isn't possible right now.
+    let Some(mut next_context_guard) = (unsafe { next_context.try_write_arc() }) else {
+        drop(prev_context_guard);
+        return switch_inner(percpu, schedule_time, token);
+    };
 
     let next_is_current_sched = Arc::ptr_eq(
         percpu
