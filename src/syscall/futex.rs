@@ -231,6 +231,23 @@ pub fn futex(
             // The scheduler clears `wake` on timeout. Hence if a timeout was
             // set and `wake` is now `None`, we timed out.
             if timeout_opt.is_some() && context::current().read(token.token()).wake.is_none() {
+                // Take our entry off the wait list. Left there, a later
+                // FUTEX_WAKE with a small count could "wake" this stale entry
+                // (we are no longer waiting) and count it, so a real waiter
+                // never wakes: lost wake-ups with wake-one condvars (the
+                // SP3 froze under load with relibc Cond::signal = wake(1)).
+                // If the entry is already gone, a FUTEX_WAKE took us (and
+                // counted us as its wake-up) as the timeout fired: report a
+                // wake, or that wake-up is lost to the caller.
+                let mut futexes_lock = FUTEXES.lock(token.token());
+                let (futexes_map, _) = futexes_lock.token_split();
+                let removed_by_us = match futexes_map.entry(target_physaddr) {
+                    Entry::Occupied(futexes) => remove_futex_entry(futexes).is_some(),
+                    Entry::Vacant(_) => false,
+                };
+                if !removed_by_us {
+                    return Ok(0);
+                }
                 return Err(Error::new(ETIMEDOUT));
             }
 
@@ -271,11 +288,13 @@ pub fn futex(
                     let mut i = 0;
                     // TODO: Use something like retain, once it is possible to tell it when to stop iterating...
                     while i < futexes.len() && woken < val {
+                        // Only a live waiter counts towards `val`: an entry of
+                        // an exited context must not use up a wake-one.
                         if let Some(ctx) = futexes[i].context_lock.upgrade() {
                             unblock_context(&ctx, &mut token.token().downgrade());
+                            woken += 1;
                         }
                         futexes.swap_remove(i);
-                        woken += 1;
                     }
 
                     if futexes.is_empty() {
