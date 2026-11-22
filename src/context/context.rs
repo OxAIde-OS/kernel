@@ -100,6 +100,8 @@ pub struct Context {
     /// Status of context
     pub status: Status,
     pub status_reason: &'static str,
+    /// DEBUG(spurious-eintr): who last made this context runnable.
+    pub last_unblock: Option<&'static core::panic::Location<'static>>,
     /// Whether the context is running, i.e. some hw-thread is using its stack, registers, address
     /// space, etc.
     ///
@@ -224,6 +226,7 @@ impl Context {
                 reason: HardBlockedReason::NotYetStarted,
             },
             status_reason: "",
+            last_unblock: None,
             running: false,
             currently_scheduled: false,
             cpu_id: None,
@@ -292,9 +295,11 @@ impl Context {
     }
 
     /// Unblock context without IPI, and return true if it was blocked before being marked runnable
+    #[track_caller]
     pub fn unblock_no_ipi(&mut self) -> bool {
         if self.status.is_soft_blocked() {
             self.status = Status::Runnable;
+            self.last_unblock = Some(core::panic::Location::caller());
             self.status_reason = "";
 
             true
