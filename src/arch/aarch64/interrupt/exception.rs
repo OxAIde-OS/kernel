@@ -206,6 +206,7 @@ exception_stack!(synchronous_exception_at_el0, |stack| {
                     );
                     let far_el1 = far_el1();
                     println!("FAR_EL1: {:#0x}", far_el1);
+                    dump_el0_instruction(stack.iret.elr_el1);
                     //crate::debugger::debugger(None);
                     stack.trace();
                     excp_handler(Exception {
@@ -234,5 +235,69 @@ impl ArchIntCtx for InterruptStack {
 
         self.iret.elr_el1 = self.preserved.x30;
         self.scratch.x0 = 1;
+    }
+}
+
+/// Translate the faulting EL0 PC through the user page tables (AT S1E1R:
+/// the kernel's view, since EL0 code pages can be execute-only)
+/// and print the physical address and the instruction word in memory there:
+/// tells a stale instruction cache (word is the expected instruction) from a
+/// page whose contents changed (zeros or garbage).
+unsafe fn dump_el0_instruction(elr: usize) {
+    let par: u64;
+    unsafe {
+        core::arch::asm!(
+            "at s1e1r, {va}",
+            "isb",
+            "mrs {par}, par_el1",
+            va = in(reg) elr,
+            par = out(reg) par,
+        );
+    }
+    if par & 1 != 0 {
+        println!("EL0 PC {:#x}: not mapped (PAR_EL1 {:#x})", elr, par);
+        return;
+    }
+    let pa = (par as usize & 0x0000_ffff_ffff_f000) | (elr & 0xfff);
+    let virt = <crate::memory::RmmA as rmm::Arch>::phys_to_virt(rmm::PhysicalAddress::new(pa)).data();
+    let word = unsafe { core::ptr::read_volatile(virt as *const u32) };
+    println!(
+        "EL0 PC {:#x} -> PA {:#x} (PAR_EL1 {:#x}): word in memory {:#010x}",
+        elr, pa, par, word
+    );
+    unsafe { walk_ttbr0(elr) };
+}
+
+/// Walk TTBR0_EL1's tables by hand for `va` (4 KiB granule, 4 levels) and
+/// print each descriptor: tells a stale TLB entry (walk differs from AT)
+/// from wrong page table contents or a wrong TTBR0.
+unsafe fn walk_ttbr0(va: usize) {
+    let (ttbr0, ttbr1, tcr): (u64, u64, u64);
+    unsafe {
+        core::arch::asm!("mrs {0}, ttbr0_el1", out(reg) ttbr0);
+        core::arch::asm!("mrs {0}, ttbr1_el1", out(reg) ttbr1);
+        core::arch::asm!("mrs {0}, tcr_el1", out(reg) tcr);
+    }
+    println!("TTBR0_EL1 {:#x} TTBR1_EL1 {:#x} TCR_EL1 {:#x}", ttbr0, ttbr1, tcr);
+    let mut table = (ttbr0 as usize) & 0x0000_ffff_ffff_f000;
+    for level in 0..4 {
+        let shift = 39 - 9 * level;
+        let index = (va >> shift) & 0x1ff;
+        let virt = <crate::memory::RmmA as rmm::Arch>::phys_to_virt(rmm::PhysicalAddress::new(
+            table + index * 8,
+        ))
+        .data();
+        let desc = unsafe { core::ptr::read_volatile(virt as *const u64) };
+        println!("  L{} table {:#x}[{}] = {:#018x}", level, table, index, desc);
+        if desc & 1 == 0 {
+            println!("  L{}: invalid", level);
+            return;
+        }
+        let next = (desc as usize) & 0x0000_ffff_ffff_f000;
+        if level == 3 || desc & 2 == 0 {
+            println!("  maps {:#x} -> {:#x} (block/page at L{})", va, next | (va & ((1 << shift) - 1)), level);
+            return;
+        }
+        table = next;
     }
 }
