@@ -48,14 +48,24 @@ struct CpuTopology {
 pub(super) enum EnableMethod {
     None,
     Psci,
+    /// Spin table: the firmware parks the CPU polling this physical address
+    /// (cpu-release-addr) and jumps to whatever non-zero entry is written
+    /// there, after a SEV (Raspberry Pi 4 armstub under U-Boot).
+    SpinTable(u64),
     Unsupported,
 }
 
 impl EnableMethod {
+    /// Secondary CPUs with this method can be started by cpu::boot.
+    pub(super) const fn startable(self) -> bool {
+        matches!(self, Self::Psci | Self::SpinTable(_))
+    }
+
     const fn name(self) -> &'static str {
         match self {
             Self::None => "none",
             Self::Psci => "psci",
+            Self::SpinTable(_) => "spin-table",
             Self::Unsupported => "unsupported",
         }
     }
@@ -146,6 +156,15 @@ fn enable_method(node: FdtNode<'_>) -> EnableMethod {
         None => EnableMethod::None,
         Some(method) => match method.as_value::<&str>() {
             Ok("psci") => EnableMethod::Psci,
+            Ok("spin-table") => match node.raw_property("cpu-release-addr") {
+                Some(addr) if addr.value.len() == 8 => EnableMethod::SpinTable(u64::from_be_bytes(
+                    addr.value.try_into().expect("8-byte cpu-release-addr"),
+                )),
+                Some(addr) if addr.value.len() == 4 => EnableMethod::SpinTable(u64::from(
+                    u32::from_be_bytes(addr.value.try_into().expect("4-byte cpu-release-addr")),
+                )),
+                _ => EnableMethod::Unsupported,
+            },
             _ => EnableMethod::Unsupported,
         },
     }
@@ -301,11 +320,11 @@ fn install(
     let psci_secondaries = topology
         .cpus
         .iter()
-        .filter(|cpu| !cpu.boot_cpu && cpu.enable_method == EnableMethod::Psci)
+        .filter(|cpu| !cpu.boot_cpu && cpu.enable_method.startable())
         .count();
 
     info!(
-        "{} CPU topology: {} enabled, {} disabled, BSP MPIDR={:#x}, {} PSCI secondaries",
+        "{} CPU topology: {} enabled, {} disabled, BSP MPIDR={:#x}, {} startable secondaries (PSCI or spin-table)",
         topology.source.name(),
         topology.cpus.len(),
         disabled,
@@ -359,7 +378,7 @@ pub(super) fn summary() -> Option<(TopologySource, usize, usize)> {
     let psci_secondaries = topology
         .cpus
         .iter()
-        .filter(|cpu| !cpu.boot_cpu && cpu.enable_method == EnableMethod::Psci)
+        .filter(|cpu| !cpu.boot_cpu && cpu.enable_method.startable())
         .count();
     Some((topology.source, topology.cpus.len(), psci_secondaries))
 }

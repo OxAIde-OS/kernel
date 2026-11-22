@@ -75,6 +75,15 @@ global_asm!(
     .balign 64
     .global __aarch64_ap_trampoline_start
 __aarch64_ap_trampoline_start:
+    // Offset 0: PSCI CPU_ON entry, x0 = BootArgs physical address.
+    b .Lap_entry
+    nop
+    // Offset 8: spin-table entry. The firmware jumps here with x0 = 0; the
+    // BSP releases one CPU at a time and stores that CPU's BootArgs physical
+    // address in the literal below first (cleaned to PoC: MMU and caches are
+    // off here).
+    ldr x0, __aarch64_ap_spin_args
+.Lap_entry:
     msr daifset, #0xf
     mov x19, x0
 
@@ -159,6 +168,11 @@ __aarch64_ap_trampoline_start:
     wfe
     b .Lap_park
 
+    .balign 8
+    .global __aarch64_ap_spin_args
+__aarch64_ap_spin_args:
+    .quad 0
+
     .global __aarch64_ap_trampoline_end
 __aarch64_ap_trampoline_end:
     .previous
@@ -182,11 +196,16 @@ __aarch64_ap_trampoline_end:
 unsafe extern "C" {
     static __aarch64_ap_trampoline_start: u8;
     static __aarch64_ap_trampoline_end: u8;
+    static __aarch64_ap_spin_args: u8;
 }
+
+/// Offset of the spin-table entry in the trampoline (see the assembly).
+const SPIN_TABLE_ENTRY_OFFSET: usize = 8;
 
 struct PreparedBootSlot {
     logical_id: LogicalCpuId,
     mpidr: u64,
+    enable_method: EnableMethod,
     stack: Kstack,
     percpu: RaiiFrame,
     args: RaiiFrame,
@@ -319,11 +338,11 @@ pub(super) fn prepare(topology: &[CpuDescription]) {
     }
     if let Some(cpu) = topology
         .iter()
-        .find(|cpu| !cpu.boot_cpu && cpu.enable_method != EnableMethod::Psci)
+        .find(|cpu| !cpu.boot_cpu && !cpu.enable_method.startable())
     {
         warn!(
-            "CPU boot resources unavailable: secondary MPIDR={:#x} is not PSCI-enabled",
-            cpu.mpidr
+            "CPU boot resources unavailable: secondary MPIDR={:#x} has enable-method {:?}",
+            cpu.mpidr, cpu.enable_method
         );
         return;
     }
@@ -367,7 +386,7 @@ pub(super) fn prepare(topology: &[CpuDescription]) {
     let cpacr = unsafe { control_regs::cpacr_el1() };
 
     for (logical_id, cpu) in topology.iter().enumerate() {
-        if cpu.boot_cpu || cpu.enable_method != EnableMethod::Psci {
+        if cpu.boot_cpu || !cpu.enable_method.startable() {
             continue;
         }
 
@@ -434,6 +453,7 @@ pub(super) fn prepare(topology: &[CpuDescription]) {
         slots.push(PreparedBootSlot {
             logical_id,
             mpidr: cpu.mpidr,
+            enable_method: cpu.enable_method,
             stack,
             percpu,
             args,
@@ -446,7 +466,7 @@ pub(super) fn prepare(topology: &[CpuDescription]) {
         idmap_root,
     });
     info!(
-        "CPU boot resources: {} PSCI slots ready, trampoline={:#x}, idmap={:#x}",
+        "CPU boot resources: {} secondary slots ready, trampoline={:#x}, idmap={:#x}",
         resources.slots.len(),
         resources.trampoline.get().base().data(),
         resources.idmap_root.data()
@@ -508,19 +528,43 @@ pub(super) fn start_secondaries() {
         args.state.store(STATE_STARTING, Ordering::Release);
         clean_data_to_poc(args as *const BootArgs as usize, size_of::<BootArgs>());
 
-        info!(
-            "CPU logical {}: PSCI CPU_ON MPIDR={:#x}",
-            slot.logical_id, slot.mpidr
-        );
-        if let Err(error) =
-            crate::arch::device::psci::cpu_on(slot.mpidr, entry_phys, slot.args.get().base().data())
-        {
-            args.state.store(STATE_FAILED, Ordering::Release);
-            error!(
-                "CPU logical {}: PSCI CPU_ON failed: {:?}",
-                slot.logical_id, error
-            );
-            break;
+        match slot.enable_method {
+            EnableMethod::SpinTable(release_addr) => {
+                info!(
+                    "CPU logical {}: spin-table release MPIDR={:#x} via {:#x}",
+                    slot.logical_id, slot.mpidr, release_addr
+                );
+                if let Err(error) = spin_table_release(
+                    resources,
+                    release_addr,
+                    slot.args.get().base().data() as u64,
+                ) {
+                    args.state.store(STATE_FAILED, Ordering::Release);
+                    error!(
+                        "CPU logical {}: spin-table release failed: {}",
+                        slot.logical_id, error
+                    );
+                    break;
+                }
+            }
+            _ => {
+                info!(
+                    "CPU logical {}: PSCI CPU_ON MPIDR={:#x}",
+                    slot.logical_id, slot.mpidr
+                );
+                if let Err(error) = crate::arch::device::psci::cpu_on(
+                    slot.mpidr,
+                    entry_phys,
+                    slot.args.get().base().data(),
+                ) {
+                    args.state.store(STATE_FAILED, Ordering::Release);
+                    error!(
+                        "CPU logical {}: PSCI CPU_ON failed: {:?}",
+                        slot.logical_id, error
+                    );
+                    break;
+                }
+            }
         }
 
         let started = unsafe { control_regs::cntvct_el0() };
@@ -611,6 +655,51 @@ pub(super) fn start_secondaries() {
     }
 
     info!("CPU activation complete: {} CPUs online", online);
+}
+
+/// Release one spin-table CPU: store its BootArgs address in the trampoline
+/// literal, then the trampoline's spin-table entry in its release address.
+/// The parked CPU reads both with its MMU and caches off, so clean them to
+/// the point of coherency, then wake it with SEV. CPUs are released one at a
+/// time (the caller waits for each handshake), so one literal is enough.
+fn spin_table_release(
+    resources: &BootResources,
+    release_addr: u64,
+    args_phys: u64,
+) -> Result<(), &'static str> {
+    let trampoline_phys = resources.trampoline.get().base().data();
+    let trampoline_virt = RmmA::phys_to_virt(resources.trampoline.get().base()).data();
+    let literal_offset = ptr::addr_of!(__aarch64_ap_spin_args) as usize
+        - ptr::addr_of!(__aarch64_ap_trampoline_start) as usize;
+    if release_addr % 8 != 0 {
+        return Err("cpu-release-addr is not 8-byte aligned");
+    }
+    unsafe {
+        let literal = (trampoline_virt + literal_offset) as *mut u64;
+        ptr::write_volatile(literal, args_phys);
+    }
+    clean_data_to_poc(trampoline_virt + literal_offset, 8);
+
+    let entry = (trampoline_phys + SPIN_TABLE_ENTRY_OFFSET) as u64;
+    // The release word normally sits in firmware-reserved low memory outside
+    // the kernel's linear map: map it as device memory (uncached) then. If it
+    // is already mapped (cacheable RAM), store and clean it to PoC instead.
+    let release_phys = PhysicalAddress::new(release_addr as usize);
+    let release_virt = RmmA::phys_to_virt(release_phys);
+    let mapped = crate::memory::KernelMapper::lock_ro()
+        .translate(release_virt)
+        .is_some();
+    let release = if mapped {
+        release_virt
+    } else {
+        unsafe { crate::memory::map_device_memory(release_phys, 8) }
+    };
+    unsafe { ptr::write_volatile(release.data() as *mut u64, entry) };
+    if mapped {
+        clean_data_to_poc(release.data(), 8);
+    }
+    unsafe { asm!("dsb sy", "sev", options(nostack)) };
+    Ok(())
 }
 
 unsafe extern "C" fn secondary_start(args_ptr: *const BootArgs) -> ! {
