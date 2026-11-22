@@ -1026,6 +1026,28 @@ fn try_direct_switch_back(
     schedule_time: u128,
     token: &mut CleanLockToken,
 ) -> bool {
+    loop {
+        if let Some(switched) = try_direct_switch_back_once(percpu, schedule_time, token) {
+            return switched;
+        }
+        // The address space was busy. Giving up here is wrong: the current
+        // context may be one we direct-switched into that has just blocked
+        // (a scheme daemon), while sched_ctxt is runnable, so schedule()
+        // would "keep running" sched_ctxt and switch() would return to the
+        // blocked context: its wait then reports a spurious EINTR (logd
+        // aborted at every Ultra96 boot). Retry with no locks held, serving
+        // TLB shootdowns so the lock holder can finish.
+        percpu.maybe_handle_tlb_shootdown();
+        core::hint::spin_loop();
+    }
+}
+
+/// One attempt; None if sched_ctxt's address space is locked right now.
+fn try_direct_switch_back_once(
+    percpu: &PercpuBlock,
+    schedule_time: u128,
+    token: &mut CleanLockToken,
+) -> Option<bool> {
     let (prev_guard, mut next_guard) = {
         let current = Ref::map(percpu.switch_internals.current_ctxt.borrow(), |c| {
             c.as_ref().expect("no current context")
@@ -1036,7 +1058,7 @@ fn try_direct_switch_back(
 
         // Not meaningful to switch back to itself.
         if Arc::ptr_eq(&current, &sched) {
-            return false;
+            return Some(false);
         }
 
         let next_lock = Arc::clone(&sched);
@@ -1060,19 +1082,19 @@ fn try_direct_switch_back(
         ),
         UpdateResult::CanSwitch
     ) {
-        return false;
+        return Some(false);
     }
 
     // Try-lock, like schedule(): we hold both contexts' write locks with
     // interrupts masked. Waiting here deadlocked the Raspberry Pi 4 (4 CPUs):
     // another CPU held this address space's lock (scheme request on a page
     // fault/mmap) and was itself spinning in unblock_context for one of the
-    // contexts locked here. On failure fall back to the normal scheduler;
-    // update_runnable only made `next` runnable, which stays true.
+    // contexts locked here. On failure the caller drops both locks and
+    // retries; update_runnable only made `next` runnable, which stays true.
     let addr_space = match next_guard.addr_space().ok() {
         Some(addrsp) => match addrsp.inner.try_read(token.token()) {
             Some(guard) => Some(unsafe { AddrSpaceSwitchReadGuard::new(guard) }),
-            None => return false,
+            None => return None,
         },
         None => None,
     };
@@ -1093,7 +1115,7 @@ fn try_direct_switch_back(
         );
     }
 
-    true
+    Some(true)
 }
 
 pub fn direct_switch_to(
