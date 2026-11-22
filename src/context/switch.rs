@@ -1068,10 +1068,19 @@ fn try_direct_switch_back(
         return false;
     }
 
-    let addr_space = next_guard
-        .addr_space()
-        .ok()
-        .map(|addrsp| unsafe { AddrSpaceSwitchReadGuard::new(addrsp.inner.read(token.token())) });
+    // Try-lock, like schedule(): we hold both contexts' write locks with
+    // interrupts masked. Waiting here deadlocked the Raspberry Pi 4 (4 CPUs):
+    // another CPU held this address space's lock (scheme request on a page
+    // fault/mmap) and was itself spinning in unblock_context for one of the
+    // contexts locked here. On failure fall back to the normal scheduler;
+    // update_runnable only made `next` runnable, which stays true.
+    let addr_space = match next_guard.addr_space().ok() {
+        Some(addrsp) => match addrsp.inner.try_read(token.token()) {
+            Some(guard) => Some(unsafe { AddrSpaceSwitchReadGuard::new(guard) }),
+            None => return false,
+        },
+        None => None,
+    };
 
     let was_idle = Arc::ptr_eq(
         ArcContextLockWriteGuard::rwlock(&prev_guard),
@@ -1159,10 +1168,20 @@ pub fn direct_switch_to(
         return switch_inner(percpu, schedule_time, token);
     }
 
-    let addr_space = next_context_guard
-        .addr_space()
-        .ok()
-        .map(|addrsp| unsafe { AddrSpaceSwitchReadGuard::new(addrsp.inner.read(token.token())) });
+    // Try-lock for the same reason as in try_direct_switch_back.
+    let next_addrsp = next_context_guard.addr_space().ok().map(Arc::clone);
+    let (addr_space, addr_space_busy) = match next_addrsp {
+        Some(ref addrsp) => match addrsp.inner.try_read(token.token()) {
+            Some(guard) => (Some(unsafe { AddrSpaceSwitchReadGuard::new(guard) }), false),
+            None => (None, true),
+        },
+        None => (None, false),
+    };
+    if addr_space_busy {
+        drop(prev_context_guard);
+        drop(next_context_guard);
+        return switch_inner(percpu, schedule_time, token);
+    }
 
     unsafe {
         switch_to(
