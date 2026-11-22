@@ -109,12 +109,17 @@ impl Arch for AArch64Arch {
     #[inline(always)]
     unsafe fn set_table(table_kind: TableKind, address: PhysicalAddress) {
         unsafe {
+            // The ISB makes the new table the one walks use before the TLB is
+            // invalidated. Without it the PE may keep walking the old table
+            // (speculatively) after the TLBI and refill the TLB with its
+            // entries: on the Raspberry Pi 4 user code then ran through the
+            // bootloader's identity map (EL0 PC translated 1:1).
             match table_kind {
                 TableKind::User => {
-                    asm!("msr ttbr0_el1, {0}", in(reg) address.data());
+                    asm!("msr ttbr0_el1, {0}", "isb", in(reg) address.data());
                 }
                 TableKind::Kernel => {
-                    asm!("msr ttbr1_el1, {0}", in(reg) address.data());
+                    asm!("msr ttbr1_el1, {0}", "isb", in(reg) address.data());
                 }
             }
             Self::invalidate_all();
