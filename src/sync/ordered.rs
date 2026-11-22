@@ -570,13 +570,20 @@ impl<L: Level, T> RwLock<L, T> {
                     };
                 }
                 None => {
-                    my_percpu.maybe_handle_tlb_shootdown();
-                    core::hint::spin_loop();
-                    #[cfg(feature = "busy_panic")]
-                    {
-                        i -= 1;
-                        if i == 0 {
-                            panic!("Deadlock at write_arc may have triggered")
+                    // Wait with plain loads before the next try_write: on
+                    // cores without LSE atomics (Cortex-A53/A72) every
+                    // try_write is a load/store-exclusive pair, and back to
+                    // back attempts kept the holder's release from getting
+                    // through (Raspberry Pi 4 hung in early userspace).
+                    while self.inner.writer_count() != 0 || self.inner.reader_count() != 0 {
+                        my_percpu.maybe_handle_tlb_shootdown();
+                        core::hint::spin_loop();
+                        #[cfg(feature = "busy_panic")]
+                        {
+                            i -= 1;
+                            if i == 0 {
+                                panic!("Deadlock at write_arc may have triggered")
+                            }
                         }
                     }
                 }
