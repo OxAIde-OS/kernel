@@ -251,6 +251,14 @@ fn get_index_for_deallocation(addr: usize) -> Option<usize> {
 }
 
 pub unsafe fn deallocate_p2frame(orig_frame: Frame, order: u32) {
+    // Diagnostic (cargo feature `poison_frames`): fill freed frames with 0xDD so that a frame that is freed while
+    // still mapped somewhere (refcount bug) shows up as 0xDDDD... pointers/data in its remaining user instead of
+    // plausible zeros or stale data.
+    #[cfg(feature = "poison_frames")]
+    unsafe {
+        let virt = crate::memory::RmmA::phys_to_virt(orig_frame.base()).data() as *mut u8;
+        core::ptr::write_bytes(virt, 0xDD, PAGE_SIZE << order);
+    }
     let index = if numa::is_supported() {
         get_index_for_deallocation(orig_frame.physaddr.get()).expect("Expected an index")
     } else {
@@ -1188,59 +1196,56 @@ impl PageInfo {
             })
         }
     }
+    /// Takes one more reference. Every transition is a single compare-exchange on the raw word (a retry loop), so
+    /// concurrent add_ref/remove_ref on the same frame (parent faulting while the forked child tears down, scheme
+    /// daemons borrowing and unborrowing) can never overwrite each other's update: the old code decided from a
+    /// snapshot and then did a plain store (One -> Cow/Shared) or a blind fetch_add.
     pub fn add_ref(&self, kind: RefKind) -> Result<(), AddRefError> {
-        match (self.refcount().expect("cannot add_ref to free frame"), kind) {
-            (RefCount::One, RefKind::Cow) => {
-                self.refcount.store(RC_USED_NOT_FREE | 2, Ordering::Relaxed)
-            }
-            (RefCount::One, RefKind::Shared) => self
-                .refcount
-                .store(RC_USED_NOT_FREE | 2 | RC_SHARED_NOT_COW, Ordering::Relaxed),
-            (RefCount::Cow(_), RefKind::Cow) | (RefCount::Shared(_), RefKind::Shared) => {
-                let old = self.refcount.fetch_add(1, Ordering::Relaxed);
-
-                // this is overflow-safe as long as the kernel can't be interrupted here, or the
-                // number of hw threads exceeds RC_COUNT_MAX + 1 - RC_MAX
-                if (old & RC_COUNT_MASK) >= RC_MAX {
-                    self.refcount.fetch_sub(1, Ordering::Relaxed);
-                    return Err(AddRefError::RcOverflow);
+        let mut raw = self.refcount.load(Ordering::Relaxed);
+        loop {
+            let new_raw = match (RefCount::from_raw(raw).expect("cannot add_ref to free frame"), kind) {
+                (RefCount::One, RefKind::Cow) => RC_USED_NOT_FREE | 2,
+                (RefCount::One, RefKind::Shared) => RC_USED_NOT_FREE | 2 | RC_SHARED_NOT_COW,
+                (RefCount::Cow(_), RefKind::Cow) | (RefCount::Shared(_), RefKind::Shared) => {
+                    if (raw & RC_COUNT_MASK) >= RC_MAX {
+                        return Err(AddRefError::RcOverflow);
+                    }
+                    raw + 1
                 }
+                (RefCount::Cow(_), RefKind::Shared) => return Err(AddRefError::CowToShared),
+                (RefCount::Shared(_), RefKind::Cow) => return Err(AddRefError::SharedToCow),
+            };
+            match self
+                .refcount
+                .compare_exchange_weak(raw, new_raw, Ordering::AcqRel, Ordering::Relaxed)
+            {
+                Ok(_) => return Ok(()),
+                Err(actual) => raw = actual,
             }
-            (RefCount::Cow(_), RefKind::Shared) => return Err(AddRefError::CowToShared),
-            (RefCount::Shared(_), RefKind::Cow) => return Err(AddRefError::SharedToCow),
         }
-        Ok(())
     }
+    /// Drops one reference; returns None when it was the last one (the caller must deallocate), else the new
+    /// count. Atomic like `add_ref`.
     #[must_use = "must deallocate if refcount reaches None"]
     pub fn remove_ref(&self) -> Option<RefCount> {
-        match self.refcount() {
-            None => panic!("refcount was already zero when calling remove_ref!"),
-            Some(RefCount::One) => {
-                // Used to be RC_USED_NOT_FREE | ?RC_SHARED_NOT_COW | 1, now becomes
-                // RC_USED_NOT_FREE
-                self.refcount.store(RC_USED_NOT_FREE, Ordering::Relaxed);
-
-                None
+        let mut raw = self.refcount.load(Ordering::Relaxed);
+        loop {
+            if raw & RC_USED_NOT_FREE != RC_USED_NOT_FREE || raw & RC_COUNT_MASK == 0 {
+                panic!("refcount was already zero when calling remove_ref!");
             }
-            Some(RefCount::Cow(_) | RefCount::Shared(_)) => RefCount::from_raw({
-                // Used to be RC_USED_NOT_FREE | ?RC_SHARED_NOT_COW | n, now becomes
-                // RC_USED_NOT_FREE | ?RC_SHARED_NOT_COW | n - 1
-
-                // if the value returned from fetch_sub indicates count==1, the caller is
-                // responsible for freeing (return value will be None as mentioned above)
-                let new_value = self.refcount.fetch_sub(1, Ordering::Relaxed) - 1;
-                assert_ne!(
-                    new_value,
-                    RC_USED_NOT_FREE - 1,
-                    "refcount underflow, allocator will break"
-                );
-                assert_eq!(
-                    new_value & RC_USED_NOT_FREE,
-                    RC_USED_NOT_FREE,
-                    "other malformed refcount"
-                );
-                new_value
-            }),
+            let count = raw & RC_COUNT_MASK;
+            // Used to be RC_USED_NOT_FREE | ?RC_SHARED_NOT_COW | n, becomes ... | n - 1; for n == 1 the flag
+            // bits go away too (RC_USED_NOT_FREE | 0) and the caller frees.
+            let new_raw = if count == 1 { RC_USED_NOT_FREE } else { raw - 1 };
+            match self
+                .refcount
+                .compare_exchange_weak(raw, new_raw, Ordering::AcqRel, Ordering::Relaxed)
+            {
+                Ok(_) => {
+                    return if count == 1 { None } else { RefCount::from_raw(new_raw) };
+                }
+                Err(actual) => raw = actual,
+            }
         }
     }
     #[track_caller]

@@ -52,6 +52,8 @@ pub mod context;
 
 /// Context switch function
 pub mod switch;
+#[cfg(feature = "wake_stats")]
+pub mod wake_stats;
 
 /// File struct - defines a scheme and a file number
 pub mod file;
@@ -156,6 +158,11 @@ pub fn unblock_context(context_lock: &Arc<ContextLock>, token: &mut LockToken<'_
             }
             return false;
         }
+        #[cfg(feature = "wake_stats")]
+        wake_stats::wake(
+            guard.debug_id,
+            guard.cpu_id.map_or(false, |c| c != crate::cpu_id()),
+        );
         guard.cpu_id
     };
 

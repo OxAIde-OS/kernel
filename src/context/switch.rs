@@ -1154,7 +1154,18 @@ pub fn direct_switch_to(
     // switch_inner side. A busy target means no direct switch right now.
     let prev_context_guard = unsafe { prev_context.write_arc() };
     drop(prev_context);
+    #[cfg(feature = "wake_stats")]
+    let caller_id = prev_context_guard.debug_id;
+    #[cfg(feature = "wake_stats")]
+    super::wake_stats::ds_begin(caller_id, schedule_time);
+    #[cfg(feature = "wake_stats")]
+    super::wake_stats::ds_target(caller_id, 0);
     let Some(mut next_context_guard) = (unsafe { next_context.try_write_arc() }) else {
+        #[cfg(feature = "wake_stats")]
+        {
+            super::wake_stats::ds_fallback(caller_id);
+            super::wake_stats::DS_LOCKED.fetch_add(1, Ordering::Relaxed);
+        }
         drop(prev_context_guard);
         return switch_inner(percpu, schedule_time, token);
     };
@@ -1172,6 +1183,21 @@ pub fn direct_switch_to(
         &next_context,
     );
 
+    #[cfg(feature = "wake_stats")]
+    super::wake_stats::ds_target(caller_id, next_context_guard.debug_id);
+    #[cfg(feature = "wake_stats")]
+    let why = {
+        let n = &*next_context_guard;
+        if n.running {
+            0
+        } else if n.currently_scheduled && !next_is_current_sched {
+            1
+        } else if !n.sched_affinity.contains(percpu.cpu_id) {
+            2
+        } else {
+            3
+        }
+    };
     if !matches!(
         update_runnable(
             &mut next_context_guard,
@@ -1182,6 +1208,12 @@ pub fn direct_switch_to(
         ),
         UpdateResult::CanSwitch
     ) {
+        #[cfg(feature = "wake_stats")]
+        {
+            super::wake_stats::ds_fallback(caller_id);
+            super::wake_stats::ds_target(caller_id, next_context_guard.debug_id);
+            super::wake_stats::ds_why(next_context_guard.debug_id, why, next_context_guard.status_reason);
+        }
         drop(prev_context_guard);
         drop(next_context_guard);
         return switch_inner(percpu, schedule_time, token);
@@ -1197,6 +1229,12 @@ pub fn direct_switch_to(
         None => (None, false),
     };
     if addr_space_busy {
+        #[cfg(feature = "wake_stats")]
+        {
+            super::wake_stats::ds_fallback(caller_id);
+            super::wake_stats::ds_target(caller_id, next_context_guard.debug_id);
+            super::wake_stats::ds_why(next_context_guard.debug_id, 4, next_context_guard.status_reason);
+        }
         drop(prev_context_guard);
         drop(next_context_guard);
         return switch_inner(percpu, schedule_time, token);
@@ -1273,6 +1311,8 @@ unsafe fn switch_to(
         prev_context.active_cpu_time += switch_time.saturating_sub(prev_context.switch_time);
     }
     next_context.switch_time = switch_time;
+    #[cfg(feature = "wake_stats")]
+    super::wake_stats::switched_in(next_context.debug_id, switch_time);
     if next_context.userspace {
         percpu.stats.set_state(cpu_stats::CpuState::User);
     } else {

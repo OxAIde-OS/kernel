@@ -95,6 +95,15 @@ self_modifying = []
 acpi = []
 lpss_debug = []
 multi_core = ["acpi"]
+# Diagnostic: per-context wake-up -> running latency in /scheme/sys/wakeup (aarch64). Off by default.
+wake_stats = []
+# Diagnostic: poison freed physical frames with 0xDD.
+poison_frames = []
+# Diagnostic: /scheme/sys/frameaudit compares every process's user mappings with the frame refcounts.
+frame_audit = []
+# Diagnostic/hardening (OFF by default: it made the Raspberry Pi 4 boot take 7 minutes): full TLB invalidate before the
+# frames of a torn-down address space (and its top-level table) are freed.
+flush_before_free = []
 numa = ["multi_core"]
 profiling = []
 drop_panic = []

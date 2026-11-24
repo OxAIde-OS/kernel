@@ -27,6 +27,10 @@ use super::{CallerCtx, HandleMap, KernelScheme, OpenResult, StrOrBytes};
 
 mod block;
 mod context;
+#[cfg(feature = "frame_audit")]
+mod frameaudit;
+#[cfg(feature = "wake_stats")]
+mod wakeup;
 mod cpu;
 mod exe;
 mod fdstat;
@@ -72,6 +76,10 @@ static HANDLES: RwLock<L1, HandleMap<Handle>> = RwLock::new(HandleMap::new());
 const FILES: &[(&str, Kind)] = &[
     ("block", Rd(block::resource)),
     ("context", Rd(context::resource)),
+    #[cfg(feature = "frame_audit")]
+    ("frameaudit", Rd(frameaudit::resource)),
+    #[cfg(feature = "wake_stats")]
+    ("wakeup", Rd(wakeup::resource)),
     ("cpu", Rd(cpu::resource)),
     #[cfg(feature = "sys_fdstat")]
     ("fdstat", Rd(fdstat::resource)),

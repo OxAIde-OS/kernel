@@ -812,6 +812,10 @@ impl AddrSpace {
     }
 
     fn inner_drop(&mut self, token: &mut CleanLockToken) {
+        #[cfg(feature = "flush_before_free")]
+        let mut deferred = DeferredFreeFlusher::new();
+        #[cfg(not(feature = "flush_before_free"))]
+        let mut deferred = NopFlusher;
         for mut grant in core::mem::take(&mut self.grants).into_iter() {
             // Unpinning the grant is allowed, because pinning only occurs in UserScheme calls to
             // prevent unmapping the mapped range twice (which would corrupt only the scheme
@@ -823,10 +827,13 @@ impl AddrSpace {
             // longer arc-rwlock wrapped, it cannot be referenced `External`ly by borrowing grants,
             // so it should suffice to iterate over PageInfos and decrement and maybe deallocate
             // the underlying pages (and send some funmaps).
-            let res = { grant.unmap(&mut self.table.utable, &mut NopFlusher) };
+            let res = { grant.unmap(&mut self.table.utable, &mut deferred) };
 
             let _ = res.unmap(token);
         }
+        // Invalidate the TLBs before any of the frames go back to the allocator (see DeferredFreeFlusher).
+        #[cfg(feature = "flush_before_free")]
+        deferred.finish();
     }
 }
 
@@ -1950,6 +1957,26 @@ impl Grant {
             dst_flusher.queue(src_frame, None, TlbShootdownActions::NEW_MAPPING);
         }
 
+        #[cfg(feature = "frame_audit")]
+        if matches!(rk, RefKind::Cow) {
+            for page_idx in 0..page_count {
+                let src_page = src_base.next_by(page_idx);
+                if let Some((phys, fl)) = src_mapper.translate(src_page.start_address()) {
+                    if fl.has_write() {
+                        if let Some(info) = get_page_info(Frame::containing(phys)) {
+                            if matches!(info.refcount(), Some(RefCount::Cow(_))) {
+                                error!(
+                                    "AUDIT fork: parent page {:#x} still WRITABLE after copy_mappings, refcount {:?}",
+                                    src_page.start_address().data(),
+                                    info.refcount()
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         Ok(Grant {
             base: dst_base,
             info: GrantInfo {
@@ -2464,6 +2491,10 @@ impl Drop for Table {
                 RmmA::set_table(TableKind::User, super::empty_cr3());
             }
         }
+        // Another CPU may still have this table as its TTBR0/CR3 (lazy switch) and cached walks of it: invalidate
+        // everywhere before the frame can be reused.
+        #[cfg(feature = "flush_before_free")]
+        rmm::PageFlushAll::<RmmA>::new().flush();
         unsafe {
             deallocate_frame(Frame::containing(self.utable.table().phys()));
         }
@@ -2518,15 +2549,24 @@ fn cow(
         // modified unless we modify it. This is the special case where the old_frame returned is
         // None.
 
-        if initial_ref_kind == RefKind::Shared {
-            old_info
-                .refcount
-                .store(initial_rc.to_raw(), Ordering::Relaxed);
+        let claimed = if initial_ref_kind == RefKind::Shared {
+            // One -> Shared(2) as a compare-exchange from the exact word we saw: if anything touched the
+            // refcount in between, do not claim the frame, fall through to the copying path below.
+            let raw = old_info.refcount.load(Ordering::Relaxed);
+            RefCount::from_raw(raw) == Some(RefCount::One)
+                && old_info
+                    .refcount
+                    .compare_exchange(raw, initial_rc.to_raw(), Ordering::AcqRel, Ordering::Relaxed)
+                    .is_ok()
+        } else {
+            true
+        };
+        if claimed {
+            return Ok(CowResult {
+                new_frame: old_frame,
+                old_frame: None,
+            });
         }
-        return Ok(CowResult {
-            new_frame: old_frame,
-            old_frame: None,
-        });
     }
 
     let new_frame;
@@ -2883,6 +2923,21 @@ fn correct_inner<'l>(
     };
 
     let new_flags = grant_flags.write(grant_flags.has_write() && allow_writable);
+    #[cfg(feature = "frame_audit")]
+    if new_flags.has_write() {
+        if let Some(info) = get_page_info(frame) {
+            if matches!(info.refcount(), Some(RefCount::Cow(_))) || info.refcount().is_none() {
+                error!(
+                    "AUDIT correct_inner: mapping frame {:#x} WRITABLE at {:#x} with refcount {:?} (access {:?}, cpu {})",
+                    frame.base().data(),
+                    faulting_page.start_address().data(),
+                    info.refcount(),
+                    access,
+                    crate::cpu_id().get()
+                );
+            }
+        }
+    }
     let Some(flush) = (unsafe {
         addr_space
             .table
@@ -2933,6 +2988,48 @@ pub trait GenericFlusher {
         phys_contiguous_count: Option<NonZeroUsize>,
         actions: TlbShootdownActions,
     );
+}
+/// Flusher for tearing down a whole address space (exit/exec): the frames of the grants are not freed one by
+/// one while TLB entries (on this CPU or, via the inner-shareable invalidate on aarch64, on others, and on CPUs
+/// that still have this space's table as their TTBR0/CR3) may still map them: the frames are collected and freed
+/// only after a full TLB invalidation.
+#[cfg(feature = "flush_before_free")]
+pub struct DeferredFreeFlusher {
+    frees: alloc::vec::Vec<(Frame, Option<NonZeroUsize>)>,
+}
+#[cfg(feature = "flush_before_free")]
+impl DeferredFreeFlusher {
+    pub fn new() -> Self {
+        Self { frees: alloc::vec::Vec::new() }
+    }
+    pub fn finish(&mut self) {
+        if self.frees.is_empty() {
+            return;
+        }
+        rmm::PageFlushAll::<RmmA>::new().flush();
+        for (frame, count) in self.frees.drain(..) {
+            handle_free_action(frame, count);
+        }
+    }
+}
+#[cfg(feature = "flush_before_free")]
+impl GenericFlusher for DeferredFreeFlusher {
+    fn queue(
+        &mut self,
+        frame: Frame,
+        phys_contiguous_count: Option<NonZeroUsize>,
+        actions: TlbShootdownActions,
+    ) {
+        if actions.contains(TlbShootdownActions::FREE) {
+            self.frees.push((frame, phys_contiguous_count));
+        }
+    }
+}
+#[cfg(feature = "flush_before_free")]
+impl Drop for DeferredFreeFlusher {
+    fn drop(&mut self) {
+        self.finish();
+    }
 }
 pub struct NopFlusher;
 impl GenericFlusher for NopFlusher {
