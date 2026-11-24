@@ -9,6 +9,8 @@ bitflags = "2"
 
 [features]
 std = []
+# Diagnostic: call a registered hook for every user PTE written with the write bit (see PTE_HOOK).
+pte_hook = []
 
 [[bin]]
 name = "rmm"

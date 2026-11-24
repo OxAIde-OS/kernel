@@ -250,6 +250,66 @@ fn get_index_for_deallocation(addr: usize) -> Option<usize> {
     None
 }
 
+/// `frame_audit`: shadow count of user mappings per physical frame (first 8 GiB), maintained from rmm's PTE_HOOK, so a
+/// frame that is returned to the allocator while still mapped by some process is caught at the free, with the
+/// kernel call chain of the culprit.
+#[cfg(feature = "frame_audit")]
+static SHADOW_MAPS: [core::sync::atomic::AtomicU16; 1 << 21] = [const { core::sync::atomic::AtomicU16::new(0) }; 1 << 21];
+
+#[cfg(feature = "frame_audit")]
+pub fn pte_write_hook(virt: usize, phys: usize, kind: u8, write: bool) {
+    static REPORTED: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+    let idx = phys >> 12;
+    if idx < SHADOW_MAPS.len() {
+        match kind {
+            1 => {
+                SHADOW_MAPS[idx].fetch_add(1, Ordering::Relaxed);
+            }
+            2 => {
+                let _ = SHADOW_MAPS[idx].fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| Some(v.saturating_sub(1)));
+            }
+            _ => {}
+        }
+    }
+    if !write || kind == 2 {
+        return;
+    }
+    let Some(info) = get_page_info(Frame::containing(PhysicalAddress::new(phys))) else { return };
+    let rc = info.refcount();
+    if matches!(rc, Some(RefCount::Cow(_))) || rc.is_none() {
+        let n = REPORTED.fetch_add(1, Ordering::Relaxed);
+        error!("AUDIT pte: WRITABLE user PTE va {:#x} -> frame {:#x}, refcount {:?}, cpu {}", virt, phys, rc, crate::cpu_id().get());
+        if n < 6 {
+            unsafe { crate::panic::stack_trace() };
+        }
+    }
+}
+
+#[cfg(feature = "frame_audit")]
+fn audit_free_while_mapped(frame: Frame, order: u32) {
+    static REPORTED: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+    for k in 0..(1usize << order) {
+        let idx = (frame.base().data() >> 12) + k;
+        if idx < SHADOW_MAPS.len() {
+            let n = SHADOW_MAPS[idx].load(Ordering::Relaxed);
+            if n != 0 {
+                let r = REPORTED.fetch_add(1, Ordering::Relaxed);
+                error!(
+                    "AUDIT free: frame {:#x} (order {}) returned to the allocator with {} user mapping(s) still present, cpu {}",
+                    idx << 12,
+                    order,
+                    n,
+                    crate::cpu_id().get()
+                );
+                if r < 10 {
+                    unsafe { crate::panic::stack_trace() };
+                }
+                break;
+            }
+        }
+    }
+}
+
 pub unsafe fn deallocate_p2frame(orig_frame: Frame, order: u32) {
     // Diagnostic (cargo feature `poison_frames`): fill freed frames with 0xDD so that a frame that is freed while
     // still mapped somewhere (refcount bug) shows up as 0xDDDD... pointers/data in its remaining user instead of
@@ -268,6 +328,8 @@ pub unsafe fn deallocate_p2frame(orig_frame: Frame, order: u32) {
 
     let initial_info = get_page_info(orig_frame)
         .unwrap_or_else(|| panic!("missing PageInfo for {orig_frame:?} being freed"));
+    #[cfg(feature = "frame_audit")]
+    audit_free_while_mapped(orig_frame, order);
     initial_info.refcount.store(0, Ordering::Relaxed);
 
     let mut largest_order = order;

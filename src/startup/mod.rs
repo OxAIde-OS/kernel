@@ -162,6 +162,8 @@ pub(crate) fn kmain(bootstrap: Bootstrap, kmain_kstack: Kstack) -> ! {
     // EMPTY_CR3 and the BSP idle context must exist before secondary CPUs are
     // released into their own context initialization.
     BSP_READY.store(true, Ordering::Release);
+    #[cfg(feature = "frame_audit")]
+    rmm::PTE_HOOK.store(crate::memory::pte_write_hook as usize, Ordering::Relaxed);
 
     #[cfg(target_arch = "aarch64")]
     {

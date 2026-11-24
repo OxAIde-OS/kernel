@@ -5,6 +5,22 @@ use crate::{
     VirtualAddress,
 };
 
+/// Hook (a `fn(virt, phys, kind, write)` as usize, 0 = none) called for every user PTE change at level 0:
+/// kind 1 = a mapping of `phys` was added (map_phys, remap to a new frame), kind 2 = a mapping of `phys` was
+/// removed (unmap_phys, remap away from the old frame). Used by the kernel's `frame_audit` feature.
+#[cfg(feature = "pte_hook")]
+pub static PTE_HOOK: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(feature = "pte_hook")]
+#[inline]
+fn call_pte_hook(virt: usize, phys: usize, kind: u8, write: bool) {
+    let h = PTE_HOOK.load(core::sync::atomic::Ordering::Relaxed);
+    if h != 0 {
+        let f: fn(usize, usize, u8, bool) = unsafe { core::mem::transmute(h) };
+        f(virt, phys, kind, write);
+    }
+}
+
 pub struct PageMapper<A, F> {
     table_kind: TableKind,
     table_addr: PhysicalAddress,
@@ -99,6 +115,15 @@ impl<A: Arch, F> PageMapper<A, F> {
                 // TODO: check this can't break alignment for large/huge pages
                 let new_entry = PageEntry::new(new_phys.data(), new_flags.data());
                 p1.set_entry(i, new_entry);
+                #[cfg(feature = "pte_hook")]
+                if virt.kind() == TableKind::User {
+                    if old_phys.data() != new_phys.data() {
+                        call_pte_hook(virt.data(), old_phys.data(), 2, false);
+                        call_pte_hook(virt.data(), new_phys.data(), 1, new_flags.has_write());
+                    } else if new_flags.has_write() {
+                        call_pte_hook(virt.data(), new_phys.data(), 0, true);
+                    }
+                }
                 if new_flags.has_execute() {
                     A::sync_icache(new_phys, A::PAGE_SIZE);
                 }
@@ -204,7 +229,16 @@ impl<A: Arch, F: FrameAllocator> PageMapper<A, F> {
                 let i = table.index_of(virt)?;
                 if table.level() == usize::from(requested_level) {
                     //TODO: check for overwriting entry
+                    #[cfg(feature = "pte_hook")]
+                    let old_present = table.entry(i).and_then(|e| e.address().ok());
                     table.set_entry(i, entry);
+                    #[cfg(feature = "pte_hook")]
+                    if virt.kind() == TableKind::User && requested_level == 0 {
+                        if let Some(old) = old_present {
+                            call_pte_hook(virt.data(), old.data(), 2, false);
+                        }
+                        call_pte_hook(virt.data(), phys.data(), 1, flags.has_write());
+                    }
                     if flags.has_execute() {
                         let size = A::PAGE_SIZE << (usize::from(requested_level) * A::PAGE_ENTRY_SHIFT);
                         A::sync_icache(phys, size);
@@ -268,7 +302,13 @@ impl<A: Arch, F: FrameAllocator> PageMapper<A, F> {
         unsafe {
             unmap_phys_inner(virt, &mut table, unmap_parents, &mut self.allocator)
                 // FIXME: may need to construct multiple page flushes if the level is higher
-                .map(|(pa, lvl, pf)| (pa, lvl, pf, PageFlush::new(virt)))
+                .map(|(pa, lvl, pf)| {
+                    #[cfg(feature = "pte_hook")]
+                    if virt.kind() == TableKind::User && lvl == 0 {
+                        call_pte_hook(virt.data(), pa.data(), 2, false);
+                    }
+                    (pa, lvl, pf, PageFlush::new(virt))
+                })
         }
     }
 }

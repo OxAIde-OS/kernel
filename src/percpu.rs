@@ -189,6 +189,12 @@ pub unsafe fn switch_arch_hook() {
         };
         if retain_pgtbl {
             // If we are not switching to a different address space, we can simply return early.
+            #[cfg(feature = "tlb_paranoia")]
+            if next_addrsp.is_some() {
+                // Experiment: flush even when the address space stays (a CPU whose TLB was not covered by a
+                // shootdown would otherwise keep stale translations of it).
+                crate::memory::RmmA::invalidate_all();
+            }
             return;
         }
         if let Some(prev_addrsp) = &*cur_addrsp {
