@@ -16,6 +16,10 @@ unsafe fn dispatch() {
     }
 
     let mut token = unsafe { CleanLockToken::new() };
+    #[cfg(feature = "irq_trace")]
+    if hwirq >= 32 && hwirq < 1020 {
+        crate::irq_trace::record(1, hwirq as u32);
+    }
     if generic_timer::handle(hwirq, raw_iar, &mut token) {
         return;
     }

@@ -96,6 +96,8 @@ mod syscall;
 
 /// Time
 mod time;
+#[cfg(feature = "irq_trace")]
+mod irq_trace;
 
 #[cfg_attr(not(test), global_allocator)]
 static ALLOCATOR: allocator::Allocator = allocator::Allocator;

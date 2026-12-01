@@ -102,6 +102,8 @@ lpss_debug = []
 multi_core = ["acpi"]
 # Diagnostic: per-context wake-up -> running latency in /scheme/sys/wakeup (aarch64). Off by default.
 wake_stats = []
+# Diagnostic: ring of IRQ entry/post timestamps in /scheme/sys/irqtrace (aarch64). Off by default.
+irq_trace = []
 # Diagnostic: poison freed physical frames with 0xDD.
 poison_frames = []
 # Diagnostic: /scheme/sys/frameaudit compares every process's user mappings with the frame refcounts.

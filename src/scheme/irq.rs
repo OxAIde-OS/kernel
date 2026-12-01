@@ -60,6 +60,8 @@ const INO_PHANDLE: u64 = 0x8003_0000_0000_0000;
 
 /// Add to the input queue
 pub fn irq_trigger(irq: u8, token: &mut CleanLockToken) {
+    #[cfg(feature = "irq_trace")]
+    crate::irq_trace::record(2, irq as u32);
     COUNTS.lock()[irq as usize] += 1;
     let fds: SmallVec<[usize; 8]> = {
         HANDLES
@@ -74,6 +76,8 @@ pub fn irq_trigger(irq: u8, token: &mut CleanLockToken) {
     for fd in fds {
         event::trigger(GlobalSchemes::Irq.scheme_id(), fd, EVENT_READ, token);
     }
+    #[cfg(feature = "irq_trace")]
+    crate::irq_trace::record(3, irq as u32);
 }
 
 #[allow(dead_code)]
