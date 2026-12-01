@@ -6,7 +6,7 @@ use core::{
 
 use syscall::CpuSet;
 
-use crate::{percpu, CPU_COUNT};
+use crate::CPU_COUNT;
 
 /// A unique number used internally by the kernel to identify CPUs.
 ///
@@ -62,12 +62,11 @@ impl LogicalCpuSet {
         Self([const { AtomicUsize::new(0) }; CPU_SET_WORDS])
     }
 
+    /// Every CPU. NOTE: upstream's c4049577 builds this from the per-CPU blocks registered so far; contexts
+    /// created (and their lazy affinity first evaluated) before the secondary CPUs are up would then be
+    /// pinned to the CPUs known at that moment. Keep it all-ones; readers mask with the real CPU count.
     pub fn all() -> Self {
-        let cpuset = LogicalCpuSet::empty();
-        percpu::all_percpu_blocks()
-            .map(|e| e.cpu_id)
-            .for_each(|e| cpuset.atomic_set(e));
-        cpuset
+        Self([const { AtomicUsize::new(!0) }; CPU_SET_WORDS])
     }
 
     pub fn contains(&self, id: LogicalCpuId) -> bool {
