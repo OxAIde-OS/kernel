@@ -280,6 +280,9 @@ impl Context {
         if self.status.is_runnable() {
             self.status = Status::Blocked;
             self.status_reason = reason;
+            // DEBUG(spurious-eintr): forget the previous unblock, so a later wake-up that does not go through
+            // unblock_no_ipi (signal, timeout, scheduler) shows as None instead of a stale location.
+            self.last_unblock = None;
             true
         } else {
             false
