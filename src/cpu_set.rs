@@ -62,10 +62,15 @@ impl LogicalCpuSet {
         Self([const { AtomicUsize::new(0) }; CPU_SET_WORDS])
     }
 
-    /// Every CPU. NOTE: upstream's c4049577 builds this from the per-CPU blocks registered so far; contexts
-    /// created (and their lazy affinity first evaluated) before the secondary CPUs are up would then be
-    /// pinned to the CPUs known at that moment. Keep it all-ones; readers mask with the real CPU count.
-    pub fn all() -> Self {
+    /// Every possible CPU, i.e. all-ones, independent of how many CPUs are up when this is evaluated.
+    ///
+    /// Upstream's c4049577 built this from the per-CPU blocks registered so far, but a context's affinity is
+    /// created (and its `Lazy` first evaluated) during early boot, before the secondary CPUs have registered:
+    /// on aarch64 those contexts (initfs, init, drivers) were then pinned to the CPUs known at that moment and
+    /// the Raspberry Pi 4 hung. The intent of that commit, that userspace only ever sees the actual CPUs, is
+    /// kept by masking in `to_raw()` / `iter()`/`Display` (the scheduler only ever asks `contains(cpu)` for
+    /// CPUs that exist).
+    pub const fn all() -> Self {
         Self([const { AtomicUsize::new(!0) }; CPU_SET_WORDS])
     }
 
@@ -89,13 +94,25 @@ impl LogicalCpuSet {
     }
 
     pub fn to_raw(&self) -> RawMask {
-        self.0.each_ref().map(|w| w.load(Ordering::Acquire))
+        // Only the CPUs that exist (see `all()`).
+        let cpu_count = crate::cpu_count() as usize;
+        let mut raw = self.0.each_ref().map(|w| w.load(Ordering::Acquire));
+        for (i, word) in raw.iter_mut().enumerate() {
+            let first = i * usize::BITS as usize;
+            if first >= cpu_count {
+                *word = 0;
+            } else if cpu_count - first < usize::BITS as usize {
+                *word &= (1_usize << (cpu_count - first)) - 1;
+            }
+        }
+        raw
     }
 
     pub fn iter(&self) -> impl Iterator<Item = LogicalCpuId> + '_ {
+        let cpu_count = crate::cpu_count();
         self.0.iter().enumerate().flat_map(move |(i, w)| {
             (0..usize::BITS).filter_map(move |b| {
-                if w.load(Ordering::Acquire) & (1 << b) != 0 {
+                if (i as u32 * usize::BITS + b) < cpu_count && w.load(Ordering::Acquire) & (1 << b) != 0 {
                     Some(LogicalCpuId::new(i as u32 * usize::BITS + b))
                 } else {
                     None
