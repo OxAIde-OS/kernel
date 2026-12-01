@@ -111,6 +111,10 @@ tlb_paranoia = []
 # Diagnostic/hardening (OFF by default: it made the Raspberry Pi 4 boot take 7 minutes): full TLB invalidate before the
 # frames of a torn-down address space (and its top-level table) are freed.
 flush_before_free = []
+# Experiment (aarch64): `dsb ish` after a CoW copy / zero-fill and before the new PTE is written, `dsb ishst` + `isb` after.
+dsb_publish = []
+# Experiment (aarch64): TLB invalidate-all (inner shareable) after every page-fault mapping instead of none.
+flush_all_cpus = []
 numa = ["multi_core"]
 profiling = []
 drop_panic = []

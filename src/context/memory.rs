@@ -2581,6 +2581,7 @@ fn cow(
             copy_frame_to_frame_directly(new_frame, old_frame);
         }
     };
+    publish_barrier(false);
 
     Ok(CowResult {
         new_frame,
@@ -2596,6 +2597,7 @@ fn map_zeroed(
 ) -> Result<Frame, PfError> {
     let must_be_zero = true;
     let new_frame = init_frame(RefCount::One, must_be_zero)?;
+    publish_barrier(false);
 
     unsafe {
         mapper
@@ -2604,8 +2606,23 @@ fn map_zeroed(
             .ok_or(PfError::Oom)?
             .ignore();
     }
+    publish_barrier(true);
 
     Ok(new_frame)
+}
+
+/// Experiment hook (feature `dsb_publish`): make the contents of a freshly copied/zeroed frame observable
+/// system-wide before a PTE pointing at it can be seen by another CPU's table walker.
+#[inline(always)]
+fn publish_barrier(_post: bool) {
+    #[cfg(all(feature = "dsb_publish", target_arch = "aarch64"))]
+    unsafe {
+        if _post {
+            core::arch::asm!("dsb ishst", "isb", options(nostack));
+        } else {
+            core::arch::asm!("dsb ish", options(nostack));
+        }
+    }
 }
 
 pub unsafe fn copy_frame_to_frame_directly(dst: Frame, src: Frame) {
@@ -2990,6 +3007,7 @@ impl<'a> PageFaultCtx<'a> {
                 }
             }
         }
+        publish_barrier(false);
         let flush = unsafe {
             // TODO: huge pages?
             addr_space.table.utable.map_phys(
@@ -3001,6 +3019,9 @@ impl<'a> PageFaultCtx<'a> {
         }
         // TODO
         .ok_or(PfError::Oom)?;
+        publish_barrier(true);
+        #[cfg(all(feature = "flush_all_cpus", target_arch = "aarch64"))]
+        rmm::PageFlushAll::<RmmA>::new().flush();
 
         Ok(flush)
     }
