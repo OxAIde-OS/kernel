@@ -11,6 +11,9 @@ bitflags = "2"
 std = []
 # Diagnostic: call a registered hook for every user PTE written with the write bit (see PTE_HOOK).
 pte_hook = []
+# Experiment: on an address-space switch (TTBR0 write) invalidate only this CPU's TLB (tlbi vmalle1) instead of broadcasting
+# to every CPU (tlbi vmalle1is). Without ASIDs a switch must flush the old space's entries, but only locally.
+tlbi_local = []
 
 [[bin]]
 name = "rmm"

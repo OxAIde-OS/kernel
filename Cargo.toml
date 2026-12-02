@@ -104,6 +104,8 @@ multi_core = ["acpi"]
 wake_stats = []
 # Diagnostic: ring of IRQ entry/post timestamps in /scheme/sys/irqtrace (aarch64). Off by default.
 irq_trace = []
+# Experiment: local (non-broadcast) TLB flush on user address-space switches (aarch64).
+tlbi_local = ["rmm/tlbi_local"]
 # Diagnostic: poison freed physical frames with 0xDD.
 poison_frames = []
 # Diagnostic: /scheme/sys/frameaudit compares every process's user mappings with the frame refcounts.

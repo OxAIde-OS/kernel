@@ -117,6 +117,13 @@ impl Arch for AArch64Arch {
             match table_kind {
                 TableKind::User => {
                     asm!("msr ttbr0_el1, {0}", "isb", in(reg) address.data());
+                    #[cfg(feature = "tlbi_local")]
+                    {
+                        // Only this CPU's TLB can hold the previous space's entries (no ASIDs): flush locally, don't
+                        // make every other CPU drop and refill its TLB on each switch.
+                        asm!("dsb ishst", "tlbi vmalle1", "dsb nsh", "isb");
+                        return;
+                    }
                 }
                 TableKind::Kernel => {
                     asm!("msr ttbr1_el1, {0}", "isb", in(reg) address.data());
