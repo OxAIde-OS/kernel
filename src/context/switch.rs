@@ -148,6 +148,17 @@ pub unsafe extern "C" fn switch_finish_hook() {
     }
 }
 
+/// Idle CPUs (set around the idle loop's halt), for feature wake_idle.
+pub static IDLE_CPUS: [AtomicBool; crate::cpu_set::MAX_CPU_COUNT as usize] =
+    [const { AtomicBool::new(false) }; crate::cpu_set::MAX_CPU_COUNT as usize];
+
+/// feature preempt_wake: reschedule now if a wake-up was queued locally since the last check.
+pub fn preempt_if_woken(token: &mut CleanLockToken) {
+    if PercpuBlock::current().switch_internals.need_resched.replace(false) {
+        switch(token);
+    }
+}
+
 /// True if a wake-up is queued on this CPU's local list (used by the idle spin).
 pub fn local_wakeup_pending() -> bool {
     PercpuBlock::current()
@@ -1493,6 +1504,9 @@ pub struct ContextSwitchPercpu {
     /// Run Queue
     pub(crate) run_queue: SpinMutex<RunContextData>,
 
+    /// A wake-up was queued on this CPU's local list (feature preempt_wake): reschedule at syscall / EL0 IRQ exit.
+    pub(crate) need_resched: Cell<bool>,
+
     pub(crate) stealable: AtomicBool,
     pub(crate) queue_len: AtomicUsize,
     pub(crate) total_weight: AtomicU64,
@@ -1509,6 +1523,7 @@ impl ContextSwitchPercpu {
             sched_ctxt: RefCell::new(None),
             idle_ctxt: RefCell::new(None),
             being_sigkilled: Cell::new(false),
+            need_resched: Cell::new(false),
             ipi_context_wakeup_list: Mutex::new(Vec::new()),
             local_wakeup_list: RefCell::new(Vec::new()),
             tmp_wakeups: RefCell::new(Vec::new()),

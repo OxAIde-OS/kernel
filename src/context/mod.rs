@@ -164,7 +164,27 @@ pub fn unblock_context(context_lock: &Arc<ContextLock>, token: &mut LockToken<'_
             guard.debug_id,
             guard.cpu_id.map_or(false, |c| c != crate::cpu_id()),
         );
-        #[cfg(feature = "wake_affine")]
+        #[cfg(feature = "wake_idle")]
+        {
+            // The woken context's CPU is the waking one: if another CPU it may use is idle, send it there (IPI) so it
+            // runs now instead of when this CPU next switches.
+            let me = crate::cpu_id();
+            let mut target = guard.cpu_id;
+            if target.map_or(true, |c| c == me) {
+                for i in 0..crate::cpu_count() {
+                    let c = crate::cpu_set::LogicalCpuId::new(i);
+                    if c != me
+                        && guard.sched_affinity.contains(c)
+                        && crate::context::switch::IDLE_CPUS[i as usize].load(core::sync::atomic::Ordering::Relaxed)
+                    {
+                        target = Some(c);
+                        break;
+                    }
+                }
+            }
+            target
+        }
+        #[cfg(all(feature = "wake_affine", not(feature = "wake_idle")))]
         {
             // Run the woken context on the CPU that wakes it when its affinity allows: the waker (a process that just
             // queued a scheme request or posted a response) is about to block, so the woken one runs at once, with no
@@ -176,7 +196,7 @@ pub fn unblock_context(context_lock: &Arc<ContextLock>, token: &mut LockToken<'_
                 guard.cpu_id
             }
         }
-        #[cfg(not(feature = "wake_affine"))]
+        #[cfg(not(any(feature = "wake_affine", feature = "wake_idle")))]
         guard.cpu_id
     };
 
@@ -214,6 +234,8 @@ pub fn wakeup_context(
     }
 
     // local wakeup
+    #[cfg(feature = "preempt_wake")]
+    PercpuBlock::current().switch_internals.need_resched.set(true);
     PercpuBlock::current()
         .switch_internals
         .local_wakeup_list

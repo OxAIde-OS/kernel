@@ -104,6 +104,10 @@ multi_core = ["acpi"]
 wake_stats = []
 # Diagnostic: ring of IRQ entry/post timestamps in /scheme/sys/irqtrace (aarch64). Off by default.
 irq_trace = []
+# Experiment: when waking a context whose CPU is the waker's and another allowed CPU is idle, migrate it there (IPI).
+wake_idle = []
+# Experiment: a wake-up queued on the local CPU sets need_resched; syscall exit and EL0 IRQ exit then call switch().
+preempt_wake = []
 # Experiment: spin (IRQs on) for ~IDLE_SPIN_NS before wfi in the idle loop, so wake-ups don't pay the wfi exit (aarch64).
 idle_spin = []
 # Experiment: wake a context on the waking CPU (when its affinity allows) instead of IPI-ing its old CPU (aarch64).

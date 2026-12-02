@@ -290,6 +290,9 @@ pub fn syscall(
         exit_this_context(None, token);
     }
 
+    #[cfg(feature = "preempt_wake")]
+    crate::context::switch::preempt_if_woken(token);
+
     // errormux turns Result<usize> into -errno
     Error::mux(result)
 }

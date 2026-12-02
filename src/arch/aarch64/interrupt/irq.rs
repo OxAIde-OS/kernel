@@ -37,7 +37,15 @@ unsafe fn dispatch() {
     // acknowledged, so there is nothing to end and nothing to report.
 }
 
-exception_stack!(irq_at_el0, |_stack| { unsafe { dispatch() } });
+exception_stack!(irq_at_el0, |_stack| {
+    unsafe { dispatch() };
+    // feature preempt_wake: a device IRQ that woke a context on this CPU lets it run now, not at the next tick.
+    #[cfg(feature = "preempt_wake")]
+    {
+        let mut token = unsafe { CleanLockToken::new() };
+        crate::context::switch::preempt_if_woken(&mut token);
+    }
+});
 
 exception_stack!(irq_at_el1, |_stack| { unsafe { dispatch() } });
 

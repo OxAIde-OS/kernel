@@ -262,7 +262,11 @@ fn run_userspace(token: &mut CleanLockToken) -> ! {
                     #[cfg(all(feature = "idle_spin", target_arch = "aarch64"))]
                     interrupt::spin_idle(crate::IDLE_SPIN_NS);
                     // Enable interrupts, then halt CPU (to save power) until the next interrupt is actually fired.
+                    #[cfg(feature = "wake_idle")]
+                    context::switch::IDLE_CPUS[crate::cpu_id().get() as usize].store(true, Ordering::Relaxed);
                     interrupt::enable_and_halt();
+                    #[cfg(feature = "wake_idle")]
+                    context::switch::IDLE_CPUS[crate::cpu_id().get() as usize].store(false, Ordering::Relaxed);
                     #[cfg(feature = "irq_trace")]
                     crate::irq_trace::record(9, crate::cpu_id().get() as u32);
                 }
