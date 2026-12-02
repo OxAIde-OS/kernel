@@ -101,6 +101,8 @@ mod time;
 pub const IDLE_SPIN_NS: u64 = 200_000;
 #[cfg(feature = "irq_trace")]
 mod irq_trace;
+#[cfg(feature = "sched_trace")]
+mod sched_trace;
 
 #[cfg_attr(not(test), global_allocator)]
 static ALLOCATOR: allocator::Allocator = allocator::Allocator;

@@ -378,6 +378,8 @@ fn schedule(
                     cur_context_guard.as_deref_mut().unwrap()
                 } else {
                     let Some(g) = (unsafe { context_lock.try_write_arc() }) else {
+                        #[cfg(feature = "sched_trace")]
+                        crate::sched_trace::record(7, 0, 0);
                         if let Some(wake) = wake_opt {
                             run_queue.timers.insert((wake, context_ref));
                         } else {
@@ -409,6 +411,8 @@ fn schedule(
                 //
                 // The idle context is runnable, but also should not be pushed.
                 if !guard.status.is_runnable() || guard.currently_scheduled || !guard.userspace {
+                    #[cfg(feature = "sched_trace")]
+                    crate::sched_trace::record(6, guard.debug_id as u64, 3 + guard.currently_scheduled as u64);
                     continue;
                 }
 
@@ -417,20 +421,29 @@ fn schedule(
                 if guard.running
                     && !(context_ptr == cur_context_ptr && context_ptr != prev_context_ptr)
                 {
+                    #[cfg(feature = "sched_trace")]
+                    crate::sched_trace::record(6, guard.debug_id as u64, 1);
                     continue;
                 }
 
                 // Nor if already pushed to any runqueue
                 if guard.queue_key.is_some() {
+                    #[cfg(feature = "sched_trace")]
+                    crate::sched_trace::record(6, guard.debug_id as u64, 2);
                     continue;
                 }
+                #[cfg(feature = "sched_trace")]
+                crate::sched_trace::record(5, guard.debug_id as u64, percpu.cpu_id.get() as u64);
                 guard.cpu_id = Some(percpu.cpu_id);
-
-                let new_vtime = guard.vtime.max(run_queue.v);
-                guard.vtime = new_vtime;
 
                 let weight = SCHED_PRIO_TO_WEIGHT[guard.prio] as u64;
                 let scaled_slice = (BASE_SLICE_TICKS as u128 * SCALE) / weight as u128;
+                // Same bound for a context that comes back (wake-up, re-queue after a direct switch).
+                let new_vtime = guard
+                    .vtime
+                    .max(run_queue.v)
+                    .min(run_queue.v.saturating_add((2 * scaled_slice) as u64));
+                guard.vtime = new_vtime;
 
                 if !guard.is_active {
                     guard.is_active = true;
@@ -503,6 +516,8 @@ fn schedule(
         NextContextResult::None => return ScheduleResult::AllContextsIdle,
     };
 
+    #[cfg(feature = "sched_trace")]
+    crate::sched_trace::record(8, next_sched_context.debug_id as u64, prev_context_guard.debug_id as u64);
     *percpu.switch_internals.sched_ctxt.borrow_mut() = Some(Arc::clone(
         ArcContextLockWriteGuard::rwlock(&next_sched_context),
     ));
@@ -584,6 +599,17 @@ fn select_next_context(
             prev_context_guard.rem_slice = 0;
         }
 
+        // A context charged the "yield penalty" over and over (ping-pong over scheme calls re-enters schedule() every few
+        // microseconds, each time with most of the slice unconsumed) ran its vtime tens of seconds ahead of the queue's
+        // virtual time and then stayed ineligible for that long (seen as 1-100 s stalls of a scheme client/server pair
+        // next to CPU hogs). Never let a context lead by more than two slices.
+        {
+            let max_lead = (2 * BASE_SLICE_TICKS as u128 * SCALE / weight as u128) as u64;
+            let limit = contexts_data.v.saturating_add(max_lead);
+            if prev_context_guard.vtime > limit {
+                prev_context_guard.vtime = limit;
+            }
+        }
         if prev_context_guard.rem_slice == 0 {
             prev_context_guard.rem_slice = BASE_SLICE_TICKS * SCALE as u64;
             let scaled_slice = (BASE_SLICE_TICKS as u128 * SCALE) / weight as u128;
@@ -637,8 +663,12 @@ fn select_next_context(
     ) in contexts_data.queue.iter()
     {
         if *vtime > ineligible_min_vtime && *vtime > contexts_data.v {
+            #[cfg(feature = "sched_trace")]
+            crate::sched_trace::record(12, *ctxt_id as u64, (*vtime - contexts_data.v) >> 16);
             continue;
         }
+        #[cfg(feature = "sched_trace")]
+        crate::sched_trace::record(13, *ctxt_id as u64, (contexts_data.v.wrapping_sub(*vtime)) >> 16);
 
         let Some(context_lock) = context_ref.upgrade() else {
             weight_change += *context_weight;
@@ -1219,6 +1249,8 @@ pub fn direct_switch_to(
             super::wake_stats::ds_fallback(caller_id);
             super::wake_stats::DS_LOCKED.fetch_add(1, Ordering::Relaxed);
         }
+        #[cfg(feature = "sched_trace")]
+        crate::sched_trace::record(4, prev_context_guard.debug_id as u64, 0x800000);
         drop(prev_context_guard);
         return switch_inner(percpu, schedule_time, token);
     };
@@ -1261,6 +1293,16 @@ pub fn direct_switch_to(
         ),
         UpdateResult::CanSwitch
     ) {
+        #[cfg(feature = "sched_trace")]
+        crate::sched_trace::record(
+            4,
+            prev_context_guard.debug_id as u64,
+            (next_context_guard.debug_id as u64 & 0xFFFF)
+                | ((next_context_guard.running as u64) << 16)
+                | ((next_context_guard.currently_scheduled as u64) << 17)
+                | ((!next_context_guard.status.is_runnable() as u64) << 18)
+                | ((!next_context_guard.sched_affinity.contains(percpu.cpu_id) as u64) << 19),
+        );
         #[cfg(feature = "wake_stats")]
         {
             super::wake_stats::ds_fallback(caller_id);
@@ -1347,6 +1389,8 @@ unsafe fn switch_to(
         }
     }
 
+    #[cfg(feature = "sched_trace")]
+    crate::sched_trace::record(3, prev_context_guard.debug_id as u64, next_context_guard.debug_id as u64);
     // Update context states and prepare for the switch.
     let prev_context = &mut *prev_context_guard;
     let next_context = &mut *next_context_guard;

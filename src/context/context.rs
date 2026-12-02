@@ -278,6 +278,8 @@ impl Context {
     /// Block the context, and return true if it was runnable before being blocked
     pub fn block(&mut self, reason: &'static str) -> bool {
         if self.status.is_runnable() {
+            #[cfg(feature = "sched_trace")]
+            crate::sched_trace::record(1, self.debug_id as u64, 0);
             self.status = Status::Blocked;
             self.status_reason = reason;
             // DEBUG(spurious-eintr): forget the previous unblock, so a later wake-up that does not go through
@@ -303,6 +305,8 @@ impl Context {
     #[track_caller]
     pub fn unblock_no_ipi(&mut self) -> bool {
         if self.status.is_soft_blocked() {
+            #[cfg(feature = "sched_trace")]
+            crate::sched_trace::record(2, self.debug_id as u64, self.cpu_id.map_or(255, |c| c.get() as u64));
             self.status = Status::Runnable;
             self.last_unblock = Some(core::panic::Location::caller());
             self.status_reason = "";

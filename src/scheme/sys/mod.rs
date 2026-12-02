@@ -33,6 +33,8 @@ mod frameaudit;
 mod wakeup;
 #[cfg(feature = "irq_trace")]
 mod irqtrace;
+#[cfg(feature = "sched_trace")]
+mod schedtrace;
 mod cpu;
 mod exe;
 mod fdstat;
@@ -84,6 +86,8 @@ const FILES: &[(&str, Kind)] = &[
     ("wakeup", Rd(wakeup::resource)),
     #[cfg(feature = "irq_trace")]
     ("irqtrace", Rd(irqtrace::resource)),
+    #[cfg(feature = "sched_trace")]
+    ("schedtrace", Rd(schedtrace::resource)),
     ("cpu", Rd(cpu::resource)),
     #[cfg(feature = "sys_fdstat")]
     ("fdstat", Rd(fdstat::resource)),

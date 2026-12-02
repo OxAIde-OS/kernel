@@ -104,6 +104,8 @@ multi_core = ["acpi"]
 wake_stats = []
 # Diagnostic: ring of IRQ entry/post timestamps in /scheme/sys/irqtrace (aarch64). Off by default.
 irq_trace = []
+# Diagnostic: scheduler event ring in /scheme/sys/schedtrace (aarch64).
+sched_trace = []
 # Experiment: scheme calls never direct-switch to the handler (find stalls caused by the sched-context/current-context split).
 no_direct_switch = []
 # Experiment: when waking a context whose CPU is the waker's and another allowed CPU is idle, migrate it there (IPI).
