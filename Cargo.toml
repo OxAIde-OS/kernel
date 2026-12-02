@@ -89,6 +89,8 @@ default = [
     "serial_debug",
     "self_modifying",
     "x86_kvm_pv",
+    # aarch64 only (the hooks are cfg-gated on target_arch): wake-up preemption, see old-tracker#18.
+    "preempt_wake",
     #"busy_panic",
     #"drop_panic",
     #"syscall_debug",
