@@ -234,7 +234,7 @@ pub fn wakeup_context(
     }
 
     // local wakeup
-    #[cfg(feature = "preempt_wake")]
+    #[cfg(any(feature = "preempt_wake", feature = "preempt_wake_sys", feature = "preempt_wake_irq"))]
     PercpuBlock::current().switch_internals.need_resched.set(true);
     PercpuBlock::current()
         .switch_internals

@@ -108,6 +108,9 @@ irq_trace = []
 wake_idle = []
 # Experiment: a wake-up queued on the local CPU sets need_resched; syscall exit and EL0 IRQ exit then call switch().
 preempt_wake = []
+# preempt_wake split in its two hooks (debugging the hog starvation): syscall exit only / EL0 IRQ exit only.
+preempt_wake_sys = []
+preempt_wake_irq = []
 # Experiment: spin (IRQs on) for ~IDLE_SPIN_NS before wfi in the idle loop, so wake-ups don't pay the wfi exit (aarch64).
 idle_spin = []
 # Experiment: wake a context on the waking CPU (when its affinity allows) instead of IPI-ing its old CPU (aarch64).
