@@ -12,6 +12,20 @@ use crate::{
     sync::CleanLockToken,
 };
 
+/// Set when the diagnostic UART has no usable interrupt: the BSP's timer tick then polls its RX FIFO,
+/// so typing on the console still reaches /scheme/debug (the Pi 4 devicetree case, old-tracker#19).
+pub static POLL_RX: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Called from the BSP timer tick: drain the UART RX FIFO if there is no RX interrupt.
+pub fn poll_rx(token: &mut CleanLockToken) {
+    if !POLL_RX.load(core::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    if let Some(mut com) = COM1.try_lock() {
+        com.receive(token);
+    }
+}
+
 pub struct Com1Irq {}
 
 impl InterruptHandler for Com1Irq {
@@ -33,7 +47,8 @@ pub unsafe fn init(fdt: &Fdt<'_>) {
             return;
         };
         let Some(irq) = get_interrupt(&node, 0) else {
-            error!("diagnostic serial port interrupt not found");
+            error!("diagnostic serial port interrupt not found: polling RX from the timer tick");
+            POLL_RX.store(true, core::sync::atomic::Ordering::Relaxed);
             return;
         };
         let Some(ic_idx) = ic_for_chip(&fdt, &node) else {
