@@ -406,11 +406,14 @@ fn schedule(
                 }
                 guard.cpu_id = Some(percpu.cpu_id);
 
-                let new_vtime = guard.vtime.max(run_queue.v);
-                guard.vtime = new_vtime;
-
                 let weight = SCHED_PRIO_TO_WEIGHT[guard.prio] as u64;
                 let scaled_slice = (BASE_SLICE_TICKS as u128 * SCALE) / weight as u128;
+                // Same bound for a context that comes back (wake-up, re-queue after a direct switch).
+                let new_vtime = guard
+                    .vtime
+                    .max(run_queue.v)
+                    .min(run_queue.v.saturating_add((2 * scaled_slice) as u64));
+                guard.vtime = new_vtime;
 
                 if !guard.is_active {
                     guard.is_active = true;
@@ -564,6 +567,17 @@ fn select_next_context(
             prev_context_guard.rem_slice = 0;
         }
 
+        // A context charged the "yield penalty" over and over (ping-pong over scheme calls re-enters schedule() every few
+        // microseconds, each time with most of the slice unconsumed) ran its vtime tens of seconds ahead of the queue's
+        // virtual time and then stayed ineligible for that long (seen as 1-100 s stalls of a scheme client/server pair
+        // next to CPU hogs). Never let a context lead by more than two slices. (old-tracker#18, kernel c569b986)
+        {
+            let max_lead = (2 * BASE_SLICE_TICKS as u128 * SCALE / weight as u128) as u64;
+            let limit = contexts_data.v.saturating_add(max_lead);
+            if prev_context_guard.vtime > limit {
+                prev_context_guard.vtime = limit;
+            }
+        }
         if prev_context_guard.rem_slice == 0 {
             prev_context_guard.rem_slice = BASE_SLICE_TICKS * SCALE as u64;
             let scaled_slice = (BASE_SLICE_TICKS as u128 * SCALE) / weight as u128;
