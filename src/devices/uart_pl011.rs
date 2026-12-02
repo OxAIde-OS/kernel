@@ -214,6 +214,36 @@ impl SerialPort {
         debug_notify(token);
     }
 
+    /// Base address for `poll_raw`.
+    pub fn base_address(&self) -> usize {
+        self.base
+    }
+
+    /// Lock-free RX drain for polling: reads the data register until the FIFO is empty (RXFE),
+    /// without looking at the interrupt status. Only the RX side registers are touched, so it
+    /// can run while another CPU holds the port's lock for TX. Returns the number of bytes read.
+    ///
+    /// # Safety
+    /// `base` must be the mapped PL011 register block.
+    pub unsafe fn poll_raw(base: usize, token: &mut CleanLockToken) -> usize {
+        let mut n = 0;
+        while n < 256 {
+            let fr = unsafe { ptr::read_volatile((base + 0x18) as *const u32) };
+            if fr & (1 << 4) != 0 {
+                break;
+            }
+            let c = unsafe { ptr::read_volatile(base as *const u32) } as u8;
+            n += 1;
+            if c != 0 {
+                debug_input(c, token);
+            }
+        }
+        if n > 0 {
+            debug_notify(token);
+        }
+        n
+    }
+
     pub fn send(&mut self, data: u8) {
         while !self.line_sts().contains(UartFrFlags::TXFE) {}
         self.write_reg(self.data_reg, data as u32);
