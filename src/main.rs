@@ -96,6 +96,9 @@ mod syscall;
 
 /// Time
 mod time;
+/// Idle spin duration (feature idle_spin).
+#[cfg(feature = "idle_spin")]
+pub const IDLE_SPIN_NS: u64 = 200_000;
 #[cfg(feature = "irq_trace")]
 mod irq_trace;
 

@@ -104,6 +104,10 @@ multi_core = ["acpi"]
 wake_stats = []
 # Diagnostic: ring of IRQ entry/post timestamps in /scheme/sys/irqtrace (aarch64). Off by default.
 irq_trace = []
+# Experiment: spin (IRQs on) for ~IDLE_SPIN_NS before wfi in the idle loop, so wake-ups don't pay the wfi exit (aarch64).
+idle_spin = []
+# Experiment: wake a context on the waking CPU (when its affinity allows) instead of IPI-ing its old CPU (aarch64).
+wake_affine = []
 # Experiment: local (non-broadcast) TLB flush on user address-space switches (aarch64).
 tlbi_local = ["rmm/tlbi_local"]
 # Diagnostic: poison freed physical frames with 0xDD.

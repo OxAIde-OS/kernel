@@ -164,6 +164,19 @@ pub fn unblock_context(context_lock: &Arc<ContextLock>, token: &mut LockToken<'_
             guard.debug_id,
             guard.cpu_id.map_or(false, |c| c != crate::cpu_id()),
         );
+        #[cfg(feature = "wake_affine")]
+        {
+            // Run the woken context on the CPU that wakes it when its affinity allows: the waker (a process that just
+            // queued a scheme request or posted a response) is about to block, so the woken one runs at once, with no
+            // IPI and no wfi exit on another CPU.
+            let me = crate::cpu_id();
+            if guard.sched_affinity.contains(me) {
+                Some(me)
+            } else {
+                guard.cpu_id
+            }
+        }
+        #[cfg(not(feature = "wake_affine"))]
         guard.cpu_id
     };
 
@@ -181,6 +194,8 @@ pub fn wakeup_context(
     let curr_cpu = crate::cpu_id();
 
     let target_cpu = cpu_id.unwrap_or(curr_cpu);
+    #[cfg(feature = "irq_trace")]
+    crate::irq_trace::record(7, target_cpu.get() as u32);
 
     if target_cpu != curr_cpu
         && let Some(percpu) = get_percpu_block(target_cpu)
@@ -192,6 +207,8 @@ pub fn wakeup_context(
             .lock(token.token())
             .push(weak);
         // Only the CPU that owns the context needs to look at its list.
+        #[cfg(feature = "irq_trace")]
+        crate::irq_trace::record(4, target_cpu.get() as u32);
         crate::ipi::ipi_single(IpiKind::Wakeup, percpu);
         return;
     }

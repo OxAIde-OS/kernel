@@ -1,6 +1,8 @@
 //! Diagnostic (cargo feature `irq_trace`): lock-free ring of interrupt timestamps, readable as /scheme/sys/irqtrace.
 //! Kinds: 1 = IRQ entry (GIC acknowledged, before dispatch), 2 = irq scheme `irq_trigger` start, 3 = events posted to
-//! the scheme's readers (the driver is now runnable). Times are CLOCK_MONOTONIC ns, the same clock userspace reads
+//! the scheme's readers (the driver is now runnable); 4 = IPI sent (irq field: target cpu), 5 = Wakeup IPI taken (cpu),
+//! 6 = about to switch after the IPI, 7 = wakeup_context entered (target cpu), 8 = idle loop about to wfi / spin,
+//! 9 = idle loop resumed (cpu in irq field). Times are CLOCK_MONOTONIC ns, the same clock userspace reads
 //! from /scheme/time/1, so they can be lined up with the LAT records of the network daemons.
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 

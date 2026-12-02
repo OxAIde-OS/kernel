@@ -58,6 +58,8 @@ pub(crate) fn handle(hwirq: u32, raw_iar: u32) -> bool {
             // queue before completing the SGI, otherwise contexts assigned to
             // this CPU can remain blocked indefinitely.
             let mut token = unsafe { CleanLockToken::new() };
+            #[cfg(feature = "irq_trace")]
+            crate::irq_trace::record(5, crate::cpu_id().get() as u32);
             preempt = drain_ipi_context_wakeups(&mut token);
             true
         }
@@ -76,6 +78,8 @@ pub(crate) fn handle(hwirq: u32, raw_iar: u32) -> bool {
     // context(s) and the current one now, like the timer tick does (after
     // the EOI: the next context may resume on another CPU).
     if preempt {
+        #[cfg(feature = "irq_trace")]
+        crate::irq_trace::record(6, crate::cpu_id().get() as u32);
         let mut token = unsafe { CleanLockToken::new() };
         crate::context::switch::switch(&mut token);
     }

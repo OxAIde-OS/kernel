@@ -148,6 +148,15 @@ pub unsafe extern "C" fn switch_finish_hook() {
     }
 }
 
+/// True if a wake-up is queued on this CPU's local list (used by the idle spin).
+pub fn local_wakeup_pending() -> bool {
+    PercpuBlock::current()
+        .switch_internals
+        .local_wakeup_list
+        .try_borrow()
+        .map_or(false, |l| !l.is_empty())
+}
+
 /// Drains the cross_cpu_wakeup_list into local_wakeup_list.
 /// This is called from the ipi handler.
 ///
