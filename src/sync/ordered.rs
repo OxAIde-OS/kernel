@@ -224,6 +224,7 @@ impl<L: Level, T> Mutex<L, T> {
     /// This function will block the local thread until it is available to acquire the mutex.
     /// Upon returning, the thread is the only thread with the mutex held.
     /// An RAII guard is returned to allow scoped unlock of the lock. When the guard goes out of scope, the mutex will be unlocked.
+    #[track_caller]
     pub fn lock<'a, LP: Lower<L> + 'a>(
         &'a self,
         lock_token: LockToken<'a, LP>,
@@ -232,12 +233,14 @@ impl<L: Level, T> Mutex<L, T> {
             #[cfg(feature = "busy_panic")]
             let mut i = DEADLOCK_SPIN_CAP;
             let my_percpu = PercpuBlock::current();
+            let mut sw = new_spin_watch();
 
             loop {
                 match self.inner.try_lock() {
                     Some(inner) => break inner,
                     None => {
                         my_percpu.maybe_handle_tlb_shootdown();
+                        spin_check(&mut sw, "lock", core::panic::Location::caller());
                         core::hint::spin_loop();
                         #[cfg(feature = "busy_panic")]
                         {
@@ -371,6 +374,7 @@ impl<L: Level, T> RwLock<L, T> {
     /// Locks this RwLock with exclusive write access, blocking the current thread until it can be acquired.
     /// This function will not return while other writers or other readers currently have access to the lock.
     /// Returns an RAII guard which will drop the write access of this RwLock when dropped.
+    #[track_caller]
     pub fn write<'a, LP: Lower<L> + 'a>(
         &'a self,
         lock_token: LockToken<'a, LP>,
@@ -379,11 +383,13 @@ impl<L: Level, T> RwLock<L, T> {
             #[cfg(feature = "busy_panic")]
             let mut i = DEADLOCK_SPIN_CAP;
             let my_percpu = PercpuBlock::current();
+            let mut sw = new_spin_watch();
             loop {
                 match self.inner.try_write() {
                     Some(inner) => break inner,
                     None => {
                         my_percpu.maybe_handle_tlb_shootdown();
+                        spin_check(&mut sw, "write", core::panic::Location::caller());
                         core::hint::spin_loop();
                         #[cfg(feature = "busy_panic")]
                         {
@@ -411,6 +417,7 @@ impl<L: Level, T> RwLock<L, T> {
     /// already holds one may result in a deadlock.
     ///
     /// Returns an RAII guard which will release this thread’s shared access once it is dropped.
+    #[track_caller]
     pub fn read<'a, LP: Lower<L> + 'a>(
         &'a self,
         lock_token: LockToken<'a, LP>,
@@ -419,11 +426,13 @@ impl<L: Level, T> RwLock<L, T> {
             #[cfg(feature = "busy_panic")]
             let mut i = DEADLOCK_SPIN_CAP;
             let my_percpu = PercpuBlock::current();
+            let mut sw = new_spin_watch();
             loop {
                 match self.inner.try_read() {
                     Some(inner) => break inner,
                     None => {
                         my_percpu.maybe_handle_tlb_shootdown();
+                        spin_check(&mut sw, "read", core::panic::Location::caller());
                         core::hint::spin_loop();
                         #[cfg(feature = "busy_panic")]
                         {
@@ -442,6 +451,7 @@ impl<L: Level, T> RwLock<L, T> {
         }
     }
 
+    #[track_caller]
     pub fn upgradeable_read<'a, LP: Lower<L> + 'a>(
         &'a self,
         lock_token: LockToken<'a, LP>,
@@ -450,11 +460,13 @@ impl<L: Level, T> RwLock<L, T> {
             #[cfg(feature = "busy_panic")]
             let mut i = DEADLOCK_SPIN_CAP;
             let my_percpu = PercpuBlock::current();
+            let mut sw = new_spin_watch();
             loop {
                 match self.inner.try_upgradeable_read() {
                     Some(inner) => break inner,
                     None => {
                         my_percpu.maybe_handle_tlb_shootdown();
+                        spin_check(&mut sw, "upgradeable_read", core::panic::Location::caller());
                         core::hint::spin_loop();
                         #[cfg(feature = "busy_panic")]
                         {
@@ -496,10 +508,12 @@ impl<L: Level, T> RwLock<L, T> {
     }
 
     // Unsafe due to not using token, currently required by context::switch
+    #[track_caller]
     pub unsafe fn write_arc(self: &Arc<Self>) -> ArcRwLockWriteGuard<L, T> {
         #[cfg(feature = "busy_panic")]
         let mut i = DEADLOCK_SPIN_CAP;
         let my_percpu = PercpuBlock::current();
+            let mut sw = new_spin_watch();
         loop {
             match self.inner.try_write() {
                 Some(guard) => {
@@ -516,6 +530,7 @@ impl<L: Level, T> RwLock<L, T> {
                     // through (Raspberry Pi 4 hung in early userspace).
                     while self.inner.writer_count() != 0 || self.inner.reader_count() != 0 {
                         my_percpu.maybe_handle_tlb_shootdown();
+                        spin_check(&mut sw, "write_arc", core::panic::Location::caller());
                         core::hint::spin_loop();
                         #[cfg(feature = "busy_panic")]
                         {
@@ -718,3 +733,32 @@ impl<L: Level, T> Drop for ArcRwLockWriteGuard<L, T> {
 /// This function can only be called if no lock is held by the calling thread/task
 #[inline]
 pub fn check_no_locks(_: LockToken<'_, L0>) {}
+
+
+#[cfg(target_arch = "aarch64")]
+type SpinWatch = crate::arch::misc::StallWatch;
+#[cfg(not(target_arch = "aarch64"))]
+type SpinWatch = ();
+
+#[inline(always)]
+fn new_spin_watch() -> SpinWatch {
+    #[cfg(target_arch = "aarch64")]
+    {
+        crate::arch::misc::StallWatch::start(3)
+    }
+}
+
+/// Diagnostic: report (once, lock-free) a lock spin that runs for 3 s, with the caller's source location.
+#[inline(always)]
+fn spin_check(_w: &mut SpinWatch, _what: &str, _loc: &core::panic::Location<'_>) {
+    #[cfg(target_arch = "aarch64")]
+    if _w.stalled() {
+        crate::arch::device::serial::raw_print(format_args!(
+            "LOCK SPIN STALL cpu {} in {} called from {}:{}\n",
+            crate::cpu_id(),
+            _what,
+            _loc.file(),
+            _loc.line()
+        ));
+    }
+}
