@@ -3258,6 +3258,12 @@ impl<'a, 'addrsp> Flusher<'a, 'addrsp> {
         }
 
         #[cfg(target_arch = "aarch64")]
+        macro_rules! stall_log {
+            ($($a:tt)*) => {
+                crate::arch::device::serial::raw_print(format_args!($($a)*))
+            };
+        }
+        #[cfg(target_arch = "aarch64")]
         let mut stall_watch = crate::arch::misc::StallWatch::start(2);
         #[cfg(target_arch = "aarch64")]
         let t_start = unsafe { crate::arch::device::cpu::registers::control_regs::cntvct_el0() };
@@ -3275,15 +3281,15 @@ impl<'a, 'addrsp> Flusher<'a, 'addrsp> {
             {
                 use crate::arch::device::cpu::registers::control_regs;
                 if stall_watch.stalled() {
-                    error!(
-                        "TLB shootdown stalled on CPU {}: acknowledgements {}/{}",
+                    stall_log!(
+                        "TLB shootdown stalled on CPU {}: acknowledgements {}/{}\n",
                         current_cpu_id,
                         self.state.ackword.load(Ordering::SeqCst),
                         affected_cpu_count
                     );
                     for blk in crate::percpu::all_percpu_blocks() {
-                        error!(
-                            "  tlb stall: cpu {} wants_shootdown={} in_active_set={}",
+                        stall_log!(
+                            "  tlb stall: cpu {} wants_shootdown={} in_active_set={}\n",
                             blk.cpu_id,
                             blk.wants_tlb_shootdown.load(Ordering::Relaxed),
                             self.active_cpus.contains(blk.cpu_id)
@@ -3295,7 +3301,7 @@ impl<'a, 'addrsp> Flusher<'a, 'addrsp> {
                         if blk.cpu_id != current_cpu_id
                             && blk.wants_tlb_shootdown.load(Ordering::Relaxed)
                         {
-                            error!("  tlb stall: re-sending TLB SGI to cpu {}", blk.cpu_id);
+                            stall_log!("  tlb stall: re-sending TLB SGI to cpu {}\n", blk.cpu_id);
                             crate::percpu::shootdown_tlb_ipi_resend(blk.cpu_id);
                         }
                     }
@@ -3305,14 +3311,14 @@ impl<'a, 'addrsp> Flusher<'a, 'addrsp> {
                 }
                 if let Some(w) = resend_watch.as_mut() {
                     if w.stalled() {
-                        error!(
-                            "TLB shootdown still stalled 3 s after the SGI re-send: acknowledgements {}/{}",
+                        stall_log!(
+                            "TLB shootdown still stalled 3 s after the SGI re-send: acknowledgements {}/{}\n",
                             self.state.ackword.load(Ordering::SeqCst),
                             affected_cpu_count
                         );
                         for blk in crate::percpu::all_percpu_blocks() {
-                            error!(
-                                "  tlb stall2: cpu {} wants_shootdown={}",
+                            stall_log!(
+                                "  tlb stall2: cpu {} wants_shootdown={}\n",
                                 blk.cpu_id,
                                 blk.wants_tlb_shootdown.load(Ordering::Relaxed)
                             );
@@ -3328,8 +3334,8 @@ impl<'a, 'addrsp> Flusher<'a, 'addrsp> {
             use crate::arch::device::cpu::registers::control_regs;
             let now = unsafe { control_regs::cntvct_el0() };
             let f = u64::from(unsafe { control_regs::cntfrq_el0() }).max(1);
-            error!(
-                "TLB shootdown on CPU {} completed: {} ms after start, {} ms after the first report, {} ms after the SGI re-send",
+            stall_log!(
+                "TLB shootdown on CPU {} completed: {} ms after start, {} ms after the first report, {} ms after the SGI re-send\n",
                 current_cpu_id,
                 now.wrapping_sub(t_start) * 1000 / f,
                 now.wrapping_sub(t_stall) * 1000 / f,

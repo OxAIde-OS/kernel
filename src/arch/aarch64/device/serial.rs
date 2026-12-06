@@ -87,3 +87,37 @@ pub unsafe fn init_acpi(irq: u32) {
         IRQ_CHIP.irq_enable(virq as u32);
     }
 }
+
+/// Lock-free console output for stall diagnostics: writes straight to the polled PL011 (no locks, so it works when
+/// another CPU holds the log or console lock). Output may interleave with other CPUs' text.
+pub fn raw_print(args: core::fmt::Arguments<'_>) {
+    use core::fmt::Write;
+    struct Raw(usize);
+    impl Write for Raw {
+        fn write_str(&mut self, s: &str) -> core::fmt::Result {
+            for b in s.bytes() {
+                if b == b'\n' {
+                    unsafe { Self::put(self.0, b'\r') };
+                }
+                unsafe { Self::put(self.0, b) };
+            }
+            Ok(())
+        }
+    }
+    impl Raw {
+        unsafe fn put(base: usize, b: u8) {
+            let mut spins = 0u32;
+            while unsafe { core::ptr::read_volatile((base + 0x18) as *const u32) } & (1 << 5) != 0 {
+                spins += 1;
+                if spins > 1_000_000 {
+                    return;
+                }
+            }
+            unsafe { core::ptr::write_volatile(base as *mut u32, b as u32) };
+        }
+    }
+    let base = POLL_BASE.load(core::sync::atomic::Ordering::Relaxed);
+    if base != 0 {
+        let _ = Raw(base).write_fmt(args);
+    }
+}
