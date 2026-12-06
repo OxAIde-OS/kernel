@@ -3270,6 +3270,14 @@ impl<'a, 'addrsp> Flusher<'a, 'addrsp> {
                     self.state.ackword.load(Ordering::SeqCst),
                     affected_cpu_count
                 );
+                for blk in crate::percpu::all_percpu_blocks() {
+                    error!(
+                        "  tlb stall: cpu {} wants_shootdown={} in_active_set={}",
+                        blk.cpu_id,
+                        blk.wants_tlb_shootdown.load(Ordering::Relaxed),
+                        self.active_cpus.contains(blk.cpu_id)
+                    );
+                }
             }
             core::hint::spin_loop();
         }
