@@ -92,6 +92,16 @@ pub fn get_all_stats() -> Vec<(LogicalCpuId, CpuStatsData)> {
 
 // PercpuBlock::current() is implemented somewhere in the arch-specific modules
 
+/// Diagnostic: send the TLB SGI again to a CPU whose request flag is still set (does not touch the flag).
+pub fn shootdown_tlb_ipi_resend(target: LogicalCpuId) {
+    if cfg!(not(feature = "multi_core")) {
+        return;
+    }
+    if let Some(blk) = get_percpu_block(target) {
+        crate::ipi::ipi_single(crate::ipi::IpiKind::Tlb, blk);
+    }
+}
+
 pub fn shootdown_tlb_ipi(target: Option<LogicalCpuId>) {
     if cfg!(not(feature = "multi_core")) {
         return;

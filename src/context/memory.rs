@@ -3259,27 +3259,82 @@ impl<'a, 'addrsp> Flusher<'a, 'addrsp> {
 
         #[cfg(target_arch = "aarch64")]
         let mut stall_watch = crate::arch::misc::StallWatch::start(2);
+        #[cfg(target_arch = "aarch64")]
+        let t_start = unsafe { crate::arch::device::cpu::registers::control_regs::cntvct_el0() };
+        // cntvct value at the first report and at the SGI re-send (0 = not yet).
+        #[cfg(target_arch = "aarch64")]
+        let mut t_stall = 0u64;
+        #[cfg(target_arch = "aarch64")]
+        let mut t_resend = 0u64;
+        #[cfg(target_arch = "aarch64")]
+        let mut resend_watch: Option<crate::arch::misc::StallWatch> = None;
 
         while self.state.ackword.load(Ordering::SeqCst) < affected_cpu_count {
             PercpuBlock::current().maybe_handle_tlb_shootdown();
             #[cfg(target_arch = "aarch64")]
-            if stall_watch.stalled() {
-                error!(
-                    "TLB shootdown stalled on CPU {}: acknowledgements {}/{}",
-                    current_cpu_id,
-                    self.state.ackword.load(Ordering::SeqCst),
-                    affected_cpu_count
-                );
-                for blk in crate::percpu::all_percpu_blocks() {
+            {
+                use crate::arch::device::cpu::registers::control_regs;
+                if stall_watch.stalled() {
                     error!(
-                        "  tlb stall: cpu {} wants_shootdown={} in_active_set={}",
-                        blk.cpu_id,
-                        blk.wants_tlb_shootdown.load(Ordering::Relaxed),
-                        self.active_cpus.contains(blk.cpu_id)
+                        "TLB shootdown stalled on CPU {}: acknowledgements {}/{}",
+                        current_cpu_id,
+                        self.state.ackword.load(Ordering::SeqCst),
+                        affected_cpu_count
                     );
+                    for blk in crate::percpu::all_percpu_blocks() {
+                        error!(
+                            "  tlb stall: cpu {} wants_shootdown={} in_active_set={}",
+                            blk.cpu_id,
+                            blk.wants_tlb_shootdown.load(Ordering::Relaxed),
+                            self.active_cpus.contains(blk.cpu_id)
+                        );
+                    }
+                    // Diagnostic: re-send the SGI to every CPU that still has the request pending. If the
+                    // ack then arrives, the SGI was lost; if not, that CPU is spinning with IRQs masked.
+                    for blk in crate::percpu::all_percpu_blocks() {
+                        if blk.cpu_id != current_cpu_id
+                            && blk.wants_tlb_shootdown.load(Ordering::Relaxed)
+                        {
+                            error!("  tlb stall: re-sending TLB SGI to cpu {}", blk.cpu_id);
+                            crate::percpu::shootdown_tlb_ipi_resend(blk.cpu_id);
+                        }
+                    }
+                    t_stall = unsafe { control_regs::cntvct_el0() };
+                    t_resend = t_stall;
+                    resend_watch = Some(crate::arch::misc::StallWatch::start(3));
+                }
+                if let Some(w) = resend_watch.as_mut() {
+                    if w.stalled() {
+                        error!(
+                            "TLB shootdown still stalled 3 s after the SGI re-send: acknowledgements {}/{}",
+                            self.state.ackword.load(Ordering::SeqCst),
+                            affected_cpu_count
+                        );
+                        for blk in crate::percpu::all_percpu_blocks() {
+                            error!(
+                                "  tlb stall2: cpu {} wants_shootdown={}",
+                                blk.cpu_id,
+                                blk.wants_tlb_shootdown.load(Ordering::Relaxed)
+                            );
+                        }
+                    }
                 }
             }
             core::hint::spin_loop();
+        }
+
+        #[cfg(target_arch = "aarch64")]
+        if t_stall != 0 {
+            use crate::arch::device::cpu::registers::control_regs;
+            let now = unsafe { control_regs::cntvct_el0() };
+            let f = u64::from(unsafe { control_regs::cntfrq_el0() }).max(1);
+            error!(
+                "TLB shootdown on CPU {} completed: {} ms after start, {} ms after the first report, {} ms after the SGI re-send",
+                current_cpu_id,
+                now.wrapping_sub(t_start) * 1000 / f,
+                now.wrapping_sub(t_stall) * 1000 / f,
+                now.wrapping_sub(t_resend) * 1000 / f,
+            );
         }
 
         for entry in pages {
