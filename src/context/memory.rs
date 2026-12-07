@@ -3237,8 +3237,8 @@ impl<'a, 'addrsp> Flusher<'a, 'addrsp> {
         // has dropped the entries), so the IPI + acknowledgement round trip is redundant. It was also a deadlock: the
         // CPU waiting for acks holds the address-space lock, while a peer spinning with IRQs masked (a lock wait that
         // does not serve shootdowns) never acknowledges (old-tracker#18). Feature `tlb_ipi` restores the old path.
-        #[cfg(all(target_arch = "aarch64", not(feature = "tlb_ipi")))]
-        {
+        #[cfg(target_arch = "aarch64")]
+        if !TLB_IPI_MODE.load(Ordering::Relaxed) {
             rmm::PageFlushAll::<RmmA>::new().flush();
             for entry in pages {
                 match entry {
@@ -3256,7 +3256,6 @@ impl<'a, 'addrsp> Flusher<'a, 'addrsp> {
             return;
         }
 
-        #[allow(unreachable_code)]
         self.state.ackword.store(0, Ordering::SeqCst);
 
         let mut affected_cpu_count = 0;
@@ -3384,6 +3383,11 @@ impl<'a, 'addrsp> Flusher<'a, 'addrsp> {
         }
     }
 }
+/// aarch64 TLB flush mode: false = broadcast TLBI only (default), true = IPI + acknowledgement round trip (the old
+/// protocol). Set at boot from the bootloader's `TLB_IPI=` environment variable (or feature `tlb_ipi`).
+pub static TLB_IPI_MODE: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(cfg!(feature = "tlb_ipi"));
+
 impl GenericFlusher for Flusher<'_, '_> {
     fn queue(
         &mut self,

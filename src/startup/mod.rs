@@ -167,6 +167,23 @@ pub(crate) fn kmain(bootstrap: Bootstrap, kmain_kstack: Kstack) -> ! {
 
     #[cfg(target_arch = "aarch64")]
     {
+        // Diagnostic A/B (old-tracker#18): the bootloader can select the old IPI + ack TLB flush with TLB_IPI=1.
+        if let Some(line) = bootstrap
+            .env
+            .split(|&b| b == b'\n')
+            .find(|l| l.starts_with(b"TLB_IPI="))
+        {
+            crate::context::memory::TLB_IPI_MODE
+                .store(line == b"TLB_IPI=1", core::sync::atomic::Ordering::Relaxed);
+        }
+        info!(
+            "TLB flush mode: {}",
+            if crate::context::memory::TLB_IPI_MODE.load(core::sync::atomic::Ordering::Relaxed) {
+                "ipi+ack"
+            } else {
+                "broadcast"
+            }
+        );
         info!("SECONDARY CPU INIT");
         crate::arch::device::cpu::start_secondaries();
     }
