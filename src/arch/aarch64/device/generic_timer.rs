@@ -261,6 +261,31 @@ fn heartbeat(cpu_id: crate::cpu_set::LogicalCpuId) {
     let freq = u64::from(unsafe { control_regs::cntfrq_el0() }).max(1);
     let me = crate::percpu::PercpuBlock::current();
     me.last_tick.store(now, Ordering::Relaxed);
+    // Lost-wake detector: wake-ups queued to this CPU but not drained for 3 s while it keeps ticking.
+    {
+        let q = me.diag_wake[0].load(Ordering::Relaxed) + me.diag_wake[2].load(Ordering::Relaxed);
+        let d = me.diag_wake[1].load(Ordering::Relaxed);
+        if q > d {
+            let since = me.diag_wake[4].load(Ordering::Relaxed);
+            if since == 0 {
+                me.diag_wake[4].store(now, Ordering::Relaxed);
+            } else if now.saturating_sub(since) > freq * 3
+                && me.diag_wake[5].swap(1, Ordering::Relaxed) == 0
+            {
+                super::serial::raw_print(format_args!(
+                    "\nWAKE PENDING: cpu {} has queued={} requeued={} drained={} prev-skipped={} (pending {} for >3 s)\n",
+                    cpu_id,
+                    me.diag_wake[0].load(Ordering::Relaxed),
+                    me.diag_wake[2].load(Ordering::Relaxed),
+                    me.diag_wake[1].load(Ordering::Relaxed),
+                    me.diag_wake[3].load(Ordering::Relaxed),
+                    q - d
+                ));
+            }
+        } else {
+            me.diag_wake[4].store(0, Ordering::Relaxed);
+        }
+    }
     if REPORTED.load(Ordering::Relaxed) {
         return;
     }
@@ -283,6 +308,13 @@ fn heartbeat(cpu_id: crate::cpu_set::LogicalCpuId) {
                 c >> 32,
                 c & 0xffff_ffff,
                 blk.wants_tlb_shootdown.load(Ordering::Relaxed)
+            ));
+            super::serial::raw_print(format_args!(
+                "     wakes: queued={} drained={} requeued={} prev-skipped={}\n",
+                blk.diag_wake[0].load(Ordering::Relaxed),
+                blk.diag_wake[1].load(Ordering::Relaxed),
+                blk.diag_wake[2].load(Ordering::Relaxed),
+                blk.diag_wake[3].load(Ordering::Relaxed)
             ));
             let dl = blk.timer_dl.load(Ordering::Relaxed);
             let gs = blk.gic_snap.load(Ordering::Relaxed);

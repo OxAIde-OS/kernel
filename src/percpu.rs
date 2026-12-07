@@ -44,6 +44,10 @@ pub struct PercpuBlock {
     pub last_tick: core::sync::atomic::AtomicU64,
     /// Diagnostic: cntvct deadline the tick handler armed, and ISPENDR0<<32|ISACTIVER0 sampled at that tick.
     pub timer_dl: core::sync::atomic::AtomicU64,
+    /// Diagnostic wake-up accounting for this CPU (hang_diag): [queued to this CPU, drained from its lists,
+    /// re-queued (try_write failed / prev not in a run queue), skipped because it was the previous context,
+    /// first tick at which queued+requeued > drained was seen (0 = none), reported flag].
+    pub diag_wake: [core::sync::atomic::AtomicU64; 6],
     pub gic_snap: core::sync::atomic::AtomicU64,
 
     // TODO: Put mailbox queues here, e.g. for TLB shootdown? Just be sure to 128-byte align it
@@ -159,6 +163,15 @@ impl PercpuBlock {
         let _ = (code, arg);
     }
 
+    /// hang_diag: bump wake-up counter `idx` (0 queued, 1 drained, 2 requeued, 3 prev-skipped) by `n`.
+    #[inline(always)]
+    pub fn diag_wake_add(&self, idx: usize, n: u64) {
+        #[cfg(feature = "hang_diag")]
+        self.diag_wake[idx].fetch_add(n, Ordering::Relaxed);
+        #[cfg(not(feature = "hang_diag"))]
+        let _ = (idx, n);
+    }
+
     pub fn maybe_handle_tlb_shootdown(&self) {
         // Plain load first. This runs in tight spin loops; an unconditional
         // swap is a load/store-exclusive pair on CPUs without LSE atomics
@@ -272,6 +285,7 @@ impl PercpuBlock {
             crumb: core::sync::atomic::AtomicU64::new(0),
             last_tick: core::sync::atomic::AtomicU64::new(0),
             timer_dl: core::sync::atomic::AtomicU64::new(0),
+            diag_wake: [const { core::sync::atomic::AtomicU64::new(0) }; 6],
             gic_snap: core::sync::atomic::AtomicU64::new(0),
             ptrace_flags: Cell::new(PtraceFlags::empty()),
             ptrace_session: RefCell::new(None),

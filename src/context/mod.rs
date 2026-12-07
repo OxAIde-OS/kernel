@@ -221,6 +221,7 @@ pub fn wakeup_context(
         && let Some(percpu) = get_percpu_block(target_cpu)
     {
         // non-local wakeup
+        percpu.diag_wake_add(0, 1);
         percpu
             .switch_internals
             .ipi_context_wakeup_list
@@ -234,6 +235,7 @@ pub fn wakeup_context(
     }
 
     // local wakeup
+    PercpuBlock::current().diag_wake_add(0, 1);
     #[cfg(any(feature = "preempt_wake", feature = "preempt_wake_sys", feature = "preempt_wake_irq"))]
     PercpuBlock::current().switch_internals.need_resched.set(true);
     PercpuBlock::current()

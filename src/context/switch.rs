@@ -358,6 +358,7 @@ fn schedule(
         // Drain from percpu
         {
             let mut local_wake = percpu.switch_internals.local_wakeup_list.borrow_mut();
+            percpu.diag_wake_add(1, local_wake.len() as u64);
             wakeups.extend(local_wake.drain(..).map(|ctx| (None, ctx)));
         }
 
@@ -367,6 +368,7 @@ fn schedule(
                 let context_ptr = Weak::as_ptr(&context_ref.0);
 
                 if context_ptr == prev_context_ptr {
+                    percpu.diag_wake_add(3, 1);
                     continue;
                 }
 
@@ -386,6 +388,7 @@ fn schedule(
                         if let Some(wake) = wake_opt {
                             run_queue.timers.insert((wake, context_ref));
                         } else {
+                            percpu.diag_wake_add(2, 1);
                             percpu
                                 .switch_internals
                                 .local_wakeup_list
@@ -1382,6 +1385,7 @@ unsafe fn switch_to(
             && matches!(prev_context_guard.status, context::Status::Runnable)
         {
             //info!("Switching `{}` => `{}`, prev was not in any runqueue despite being runnable", prev_context_guard.name, next_context_guard.name);
+            percpu.diag_wake_add(2, 1);
             percpu
                 .switch_internals
                 .local_wakeup_list
