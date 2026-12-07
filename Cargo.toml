@@ -112,6 +112,8 @@ no_direct_switch = []
 wake_idle = []
 # Experiment: a wake-up queued on the local CPU sets need_resched; syscall exit and EL0 IRQ exit then call switch().
 preempt_wake = []
+# aarch64: keep the TLB shootdown IPI + ack protocol (default: rely on broadcast TLBI, old-tracker#18)
+tlb_ipi = []
 # preempt_wake split in its two hooks (debugging the hog starvation): syscall exit only / EL0 IRQ exit only.
 preempt_wake_sys = []
 preempt_wake_irq = []

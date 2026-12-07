@@ -3233,6 +3233,30 @@ impl<'a, 'addrsp> Flusher<'a, 'addrsp> {
             return;
         }
 
+        // aarch64: TLB invalidation is broadcast in hardware (`tlbi vmalle1is` + `dsb ish` completes only when every CPU
+        // has dropped the entries), so the IPI + acknowledgement round trip is redundant. It was also a deadlock: the
+        // CPU waiting for acks holds the address-space lock, while a peer spinning with IRQs masked (a lock wait that
+        // does not serve shootdowns) never acknowledges (old-tracker#18). Feature `tlb_ipi` restores the old path.
+        #[cfg(all(target_arch = "aarch64", not(feature = "tlb_ipi")))]
+        {
+            rmm::PageFlushAll::<RmmA>::new().flush();
+            for entry in pages {
+                match entry {
+                    PageQueueEntry::Free {
+                        base,
+                        phys_contiguous_count,
+                    } => {
+                        handle_free_action(base, phys_contiguous_count);
+                    }
+                    PageQueueEntry::Other { actions } => {
+                        let _ = actions;
+                    }
+                }
+            }
+            return;
+        }
+
+        #[allow(unreachable_code)]
         self.state.ackword.store(0, Ordering::SeqCst);
 
         let mut affected_cpu_count = 0;
