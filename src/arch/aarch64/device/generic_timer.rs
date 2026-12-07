@@ -252,7 +252,7 @@ fn heartbeat(cpu_id: crate::cpu_set::LogicalCpuId) {
     let mut stale = false;
     for blk in crate::percpu::all_percpu_blocks() {
         let t = blk.last_tick.load(Ordering::Relaxed);
-        if blk.cpu_id != cpu_id && t != 0 && now.wrapping_sub(t) > freq * 3 {
+        if blk.cpu_id != cpu_id && t != 0 && now.saturating_sub(t) > freq * 3 {
             stale = true;
         }
     }
@@ -264,7 +264,7 @@ fn heartbeat(cpu_id: crate::cpu_set::LogicalCpuId) {
             super::serial::raw_print(format_args!(
                 "  cpu {}: last tick {} ms ago, crumb code {} arg {:#x}, wants_shootdown={}\n",
                 blk.cpu_id,
-                now.wrapping_sub(t) * 1000 / freq,
+                now.saturating_sub(t) * 1000 / freq,
                 c >> 32,
                 c & 0xffff_ffff,
                 blk.wants_tlb_shootdown.load(Ordering::Relaxed)
