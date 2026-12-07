@@ -42,6 +42,9 @@ pub struct PercpuBlock {
     /// Diagnostic (old-tracker#18): last coarse location of this CPU (code << 32 | arg) and its last timer tick.
     pub crumb: core::sync::atomic::AtomicU64,
     pub last_tick: core::sync::atomic::AtomicU64,
+    /// Diagnostic: cntvct deadline the tick handler armed, and ISPENDR0<<32|ISACTIVER0 sampled at that tick.
+    pub timer_dl: core::sync::atomic::AtomicU64,
+    pub gic_snap: core::sync::atomic::AtomicU64,
 
     // TODO: Put mailbox queues here, e.g. for TLB shootdown? Just be sure to 128-byte align it
     // first to avoid cache invalidation.
@@ -265,6 +268,8 @@ impl PercpuBlock {
             wants_tlb_shootdown: AtomicBool::new(false),
             crumb: core::sync::atomic::AtomicU64::new(0),
             last_tick: core::sync::atomic::AtomicU64::new(0),
+            timer_dl: core::sync::atomic::AtomicU64::new(0),
+            gic_snap: core::sync::atomic::AtomicU64::new(0),
             ptrace_flags: Cell::new(PtraceFlags::empty()),
             ptrace_session: RefCell::new(None),
             inside_syscall: Cell::new(false),

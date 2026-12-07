@@ -45,6 +45,29 @@ fn write32(base: usize, offset: u32, value: u32) {
     unsafe { write_volatile((base + offset as usize) as *mut u32, value) }
 }
 
+/// Diagnostic (old-tracker#18): this CPU's banked GIC state, read lock-free:
+/// [GICD_ISENABLER0, ISPENDR0, ISACTIVER0, SPENDSGIR0 (SGI 0-3 source bits), GICC_RPR, GICC_HPPIR, GICC_PMR, GICC_CTLR]
+/// plus the shared SPI pending words ISPENDR1 and ISACTIVER1 (IRQ 32-63).
+pub(crate) fn dump_current_cpu() -> [u32; 10] {
+    let dist = GICD_BASE.load(Ordering::Acquire);
+    let cpu = GICC_BASE.load(Ordering::Acquire);
+    if dist == 0 || cpu == 0 {
+        return [0; 10];
+    }
+    [
+        read32(dist, GICD_ISENABLER),
+        read32(dist, 0x200),
+        read32(dist, 0x300),
+        read32(dist, 0xf20),
+        read32(cpu, 0x14),
+        read32(cpu, 0x18),
+        read32(cpu, GICC_PMR),
+        read32(cpu, GICC_CTLR),
+        read32(dist, 0x204),
+        read32(dist, 0x304),
+    ]
+}
+
 fn read_current_cpu_target_mask(dist: usize) -> u8 {
     // GICD_ITARGETSR0-7 are banked and read-only for SGIs/PPIs. Fold each
     // word into one byte and scan all eight registers, as some implementations

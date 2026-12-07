@@ -224,6 +224,18 @@ pub(crate) fn handle(hwirq: u32, raw_iar: u32, token: &mut CleanLockToken) -> bo
     // switch to a context which may subsequently resume on another CPU.
     irqchip::end_root(raw_iar);
     program_current(config);
+    {
+        let me = crate::percpu::PercpuBlock::current();
+        me.timer_dl.store(
+            unsafe { control_regs::cntvct_el0() } + u64::from(config.reload_count),
+            core::sync::atomic::Ordering::Relaxed,
+        );
+        let g = irqchip::gic::dump_current_cpu();
+        me.gic_snap.store(
+            (u64::from(g[1]) << 32) | u64::from(g[2]),
+            core::sync::atomic::Ordering::Relaxed,
+        );
+    }
 
     if cpu_id == crate::cpu_set::LogicalCpuId::BSP {
         timeout::trigger(token);
@@ -269,6 +281,21 @@ fn heartbeat(cpu_id: crate::cpu_set::LogicalCpuId) {
                 c & 0xffff_ffff,
                 blk.wants_tlb_shootdown.load(Ordering::Relaxed)
             ));
+            let dl = blk.timer_dl.load(Ordering::Relaxed);
+            let gs = blk.gic_snap.load(Ordering::Relaxed);
+            super::serial::raw_print(format_args!(
+                "     at its last tick: timer deadline {} ms {} now, ISPENDR0={:#x} ISACTIVER0={:#x}\n",
+                if dl > now { (dl - now) * 1000 / freq } else { (now - dl) * 1000 / freq },
+                if dl > now { "after" } else { "before" },
+                gs >> 32,
+                gs & 0xffff_ffff
+            ));
         }
+        let g = irqchip::gic::dump_current_cpu();
+        let ctl = unsafe { control_regs::vtmr_ctrl() };
+        super::serial::raw_print(format_args!(
+            "  cpu {} now (GIC banked): ISENABLER0={:#x} ISPENDR0={:#x} ISACTIVER0={:#x} SPENDSGIR0={:#x} RPR={:#x} HPPIR={:#x} PMR={:#x} GICC_CTLR={:#x} SPI ISPENDR1={:#x} ISACTIVER1={:#x} CNTV_CTL={:#x}\n",
+            cpu_id, g[0], g[1], g[2], g[3], g[4], g[5], g[6], g[7], g[8], g[9], ctl
+        ));
     }
 }
