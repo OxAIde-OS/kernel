@@ -156,7 +156,10 @@ impl KernelScheme for PipeScheme {
             );
             pipe.write_condition.notify(token);
 
-            !pipe.writer_is_alive.load(Ordering::SeqCst)
+            // A pipe opened without ever dup'ing the write end (anything that merely opens /scheme/pipe, e.g. a
+            // path lookup) has writer_is_alive set but no writer can ever appear: the write end is created by
+            // dup'ing this read end. Without this, such a pipe stayed in PIPES for ever (old-tracker#27).
+            !pipe.writer_is_alive.load(Ordering::SeqCst) || !pipe.has_run_dup.load(Ordering::SeqCst)
         };
 
         if can_remove {
