@@ -3281,28 +3281,28 @@ impl<'a, 'addrsp> Flusher<'a, 'addrsp> {
             rmm::PageFlushAll::<RmmA>::new().flush();
         }
 
-        #[cfg(target_arch = "aarch64")]
+        #[cfg(all(target_arch = "aarch64", feature = "hang_diag"))]
         macro_rules! stall_log {
             ($($a:tt)*) => {
                 crate::arch::device::serial::raw_print(format_args!($($a)*))
             };
         }
-        #[cfg(target_arch = "aarch64")]
+        #[cfg(all(target_arch = "aarch64", feature = "hang_diag"))]
         let mut stall_watch = crate::arch::misc::StallWatch::start(2);
-        #[cfg(target_arch = "aarch64")]
+        #[cfg(all(target_arch = "aarch64", feature = "hang_diag"))]
         let t_start = unsafe { crate::arch::device::cpu::registers::control_regs::cntvct_el0() };
         // cntvct value at the first report and at the SGI re-send (0 = not yet).
-        #[cfg(target_arch = "aarch64")]
+        #[cfg(all(target_arch = "aarch64", feature = "hang_diag"))]
         let mut t_stall = 0u64;
-        #[cfg(target_arch = "aarch64")]
+        #[cfg(all(target_arch = "aarch64", feature = "hang_diag"))]
         let mut t_resend = 0u64;
-        #[cfg(target_arch = "aarch64")]
+        #[cfg(all(target_arch = "aarch64", feature = "hang_diag"))]
         let mut resend_watch: Option<crate::arch::misc::StallWatch> = None;
 
         PercpuBlock::current().set_crumb(5, affected_cpu_count as u32);
         while self.state.ackword.load(Ordering::SeqCst) < affected_cpu_count {
             PercpuBlock::current().maybe_handle_tlb_shootdown();
-            #[cfg(target_arch = "aarch64")]
+            #[cfg(all(target_arch = "aarch64", feature = "hang_diag"))]
             {
                 use crate::arch::device::cpu::registers::control_regs;
                 if stall_watch.stalled() {
@@ -3354,7 +3354,7 @@ impl<'a, 'addrsp> Flusher<'a, 'addrsp> {
             core::hint::spin_loop();
         }
 
-        #[cfg(target_arch = "aarch64")]
+        #[cfg(all(target_arch = "aarch64", feature = "hang_diag"))]
         if t_stall != 0 {
             use crate::arch::device::cpu::registers::control_regs;
             let now = unsafe { control_regs::cntvct_el0() };

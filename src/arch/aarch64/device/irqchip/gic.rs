@@ -48,6 +48,7 @@ fn write32(base: usize, offset: u32, value: u32) {
 /// Diagnostic (old-tracker#18): this CPU's banked GIC state, read lock-free:
 /// [GICD_ISENABLER0, ISPENDR0, ISACTIVER0, SPENDSGIR0 (SGI 0-3 source bits), GICC_RPR, GICC_HPPIR, GICC_PMR, GICC_CTLR]
 /// plus the shared SPI pending words ISPENDR1 and ISACTIVER1 (IRQ 32-63).
+#[allow(dead_code)]
 pub(crate) fn dump_current_cpu() -> [u32; 10] {
     let dist = GICD_BASE.load(Ordering::Acquire);
     let cpu = GICC_BASE.load(Ordering::Acquire);

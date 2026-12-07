@@ -152,8 +152,11 @@ impl PercpuBlock {
     /// 6 lock spin line, 7 irq hwirq, 8 idle wfi).
     #[inline(always)]
     pub fn set_crumb(&self, code: u32, arg: u32) {
+        #[cfg(feature = "hang_diag")]
         self.crumb
             .store(((code as u64) << 32) | arg as u64, Ordering::Relaxed);
+        #[cfg(not(feature = "hang_diag"))]
+        let _ = (code, arg);
     }
 
     pub fn maybe_handle_tlb_shootdown(&self) {

@@ -213,6 +213,7 @@ pub(crate) fn handle(hwirq: u32, raw_iar: u32, token: &mut CleanLockToken) -> bo
     }
 
     let cpu_id = crate::cpu_id();
+    #[cfg(feature = "hang_diag")]
     heartbeat(cpu_id);
 
     if cpu_id == crate::cpu_set::LogicalCpuId::BSP {
@@ -224,6 +225,7 @@ pub(crate) fn handle(hwirq: u32, raw_iar: u32, token: &mut CleanLockToken) -> bo
     // switch to a context which may subsequently resume on another CPU.
     irqchip::end_root(raw_iar);
     program_current(config);
+    #[cfg(feature = "hang_diag")]
     {
         let me = crate::percpu::PercpuBlock::current();
         me.timer_dl.store(
@@ -249,6 +251,7 @@ pub(crate) fn handle(hwirq: u32, raw_iar: u32, token: &mut CleanLockToken) -> bo
     true
 }
 
+#[cfg(feature = "hang_diag")]
 /// Diagnostic (old-tracker#18): every tick stamps this CPU; if another CPU has not ticked for 3 s, print every CPU's
 /// breadcrumb and tick age through the lock-free UART path (once). A CPU spinning with IRQs masked shows up here.
 fn heartbeat(cpu_id: crate::cpu_set::LogicalCpuId) {
