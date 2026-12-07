@@ -11,6 +11,7 @@ use crate::{
 use super::InterruptStack;
 
 exception_stack!(synchronous_exception_at_el1_with_sp0, |stack| {
+    crate::arch::device::serial::raw_fault_dump("sync el1 sp0", stack);
     println!("Synchronous exception at EL1 with SP0");
     stack.trace();
     loop {}
@@ -152,6 +153,7 @@ exception_stack!(synchronous_exception_at_el1_with_spx, |stack| {
             exception_code(stack.iret.esr_el1),
             "sync_exc_el1_spx",
         ) {
+            crate::arch::device::serial::raw_fault_dump("sync el1 spx", stack);
             println!("Synchronous exception at EL1 with SPx");
             if exception_code(stack.iret.esr_el1) == 0b100101 {
                 let far_el1 = far_el1();
@@ -220,6 +222,7 @@ exception_stack!(synchronous_exception_at_el0, |stack| {
 });
 
 exception_stack!(unhandled_exception, |stack| {
+    crate::arch::device::serial::raw_fault_dump("unhandled", stack);
     println!("Unhandled exception");
     stack.trace();
     loop {}

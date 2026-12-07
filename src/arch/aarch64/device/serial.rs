@@ -121,3 +121,48 @@ pub fn raw_print(args: core::fmt::Arguments<'_>) {
         let _ = Raw(base).write_fmt(args);
     }
 }
+
+/// Lock-free dump of a fatal exception: CPU, ELR/ESR/FAR/SPSR/SP_EL0 and the kernel frame-pointer chain. The locked
+/// println! path can deadlock when the fault happens while the log lock is held (the CPU then spins silently).
+pub fn raw_fault_dump(what: &str, stack: &crate::arch::aarch64::interrupt::InterruptStack) {
+    use core::sync::atomic::{AtomicBool, Ordering};
+    static IN_DUMP: AtomicBool = AtomicBool::new(false);
+    let far: usize;
+    unsafe { core::arch::asm!("mrs {}, far_el1", out(reg) far) };
+    let (elr, esr, spsr, sp0) = (
+        stack.iret.elr_el1,
+        stack.iret.esr_el1,
+        stack.iret.spsr_el1,
+        stack.iret.sp_el0,
+    );
+    let (x29, x30) = (stack.preserved.x29, stack.preserved.x30);
+    raw_print(format_args!(
+        "\nFATAL EXC [{}] cpu {} ELR={:#x} ESR={:#x} FAR={:#x} SPSR={:#x} SP_EL0={:#x} LR={:#x} FP={:#x}\n",
+        what,
+        crate::cpu_id(),
+        elr,
+        esr,
+        far,
+        spsr,
+        sp0,
+        x30,
+        x29
+    ));
+    if IN_DUMP.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    // Walk the frame-pointer chain while it stays in the kernel half and 16-byte aligned.
+    let mut fp = x29;
+    for i in 0..16 {
+        if fp < 0xffff_0000_0000_0000 || fp & 0xf != 0 {
+            break;
+        }
+        let (next, ret) = unsafe { (*(fp as *const usize), *((fp + 8) as *const usize)) };
+        raw_print(format_args!("  #{} ret={:#x}\n", i, ret));
+        if next <= fp {
+            break;
+        }
+        fp = next;
+    }
+    IN_DUMP.store(false, Ordering::Release);
+}

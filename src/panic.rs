@@ -34,6 +34,8 @@ fn panic_handler(info: &PanicInfo) -> ! {
 
 #[cfg_attr(test, expect(dead_code))]
 fn panic_handler_inner(info: &PanicInfo) -> ! {
+    #[cfg(target_arch = "aarch64")]
+    crate::arch::device::serial::raw_print(format_args!("\nKERNEL PANIC (raw) cpu {}: {}\n", cpu_id(), info));
     println!("KERNEL PANIC: {}", info);
 
     unsafe {
