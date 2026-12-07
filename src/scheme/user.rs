@@ -912,7 +912,12 @@ impl UserInner {
                         context.status = Status::Runnable;
                         wake = (true, context.cpu_id);
                     }
-                    context.fmap_ret = Some(Frame::containing(frame));
+                    // Hold a reference until the client has mapped the frame: the scheme daemon may unmap (and so
+                    // free) the page while the client is still being woken (old-tracker#24).
+                    let fmap_frame = Frame::containing(frame);
+                    context.fmap_ret_ref = crate::memory::get_page_info(fmap_frame)
+                        .is_some_and(|info| info.add_ref(crate::memory::RefKind::Shared).is_ok());
+                    context.fmap_ret = Some(fmap_frame);
                 }
                 if wake.0 {
                     wakeup_context(&context_lock, wake.1, &mut token.downgrade());

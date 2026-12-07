@@ -168,6 +168,8 @@ pub struct Context {
     pub userspace: bool,
     pub being_sigkilled: bool,
     pub fmap_ret: Option<Frame>,
+    /// A page reference was taken on `fmap_ret` when the scheme responded (released after the client mapped it).
+    pub fmap_ret_ref: bool,
     /// Priority
     pub prio: usize,
     /// Virtual Run Time
@@ -249,6 +251,7 @@ impl Context {
             files: Arc::new(RwLock::new(FdTbl::new())),
             userspace: false,
             fmap_ret: None,
+            fmap_ret_ref: false,
             prio: 20,
             vtime: 0,
             vd: 0,

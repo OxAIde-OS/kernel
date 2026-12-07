@@ -2932,6 +2932,7 @@ impl<'a> PageFaultCtx<'a> {
         token: &mut CleanLockToken,
     ) -> Result<Option<PageFlush<RmmA>>, PfError> {
         // TODO: NonfatalInternalError if !MAP_LAZY
+        let fmap_ref;
         let frame = {
             let (scheme_res, scheme_number) = {
                 let desc = file_ref.description.read(token.token());
@@ -2960,11 +2961,14 @@ impl<'a> PageFaultCtx<'a> {
 
             super::switch(token);
 
-            let frame = context_lock
-                .write(token.token())
-                .fmap_ret
-                .take()
-                .ok_or(PfError::NonfatalInternalError)?;
+            let (frame, held) = {
+                let mut ctx = context_lock.write(token.token());
+                let held = core::mem::replace(&mut ctx.fmap_ret_ref, false);
+                (ctx.fmap_ret.take(), held)
+            };
+            let frame = frame.ok_or(PfError::NonfatalInternalError)?;
+            // Release the reference taken when the scheme responded once this function is done mapping.
+            fmap_ref = FmapFrameRef(held.then_some(frame));
 
             info!("Got frame {:?} from external fmap", frame);
 
@@ -3122,6 +3126,15 @@ impl GenericFlusher for DeferredFreeFlusher {
 impl Drop for DeferredFreeFlusher {
     fn drop(&mut self) {
         self.finish();
+    }
+}
+/// Reference on an fmap response frame, dropped after the client mapped it (or failed to).
+struct FmapFrameRef(Option<Frame>);
+impl Drop for FmapFrameRef {
+    fn drop(&mut self) {
+        if let Some(frame) = self.0.take() {
+            handle_free_action(frame, None);
+        }
     }
 }
 pub struct NopFlusher;
