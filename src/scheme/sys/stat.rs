@@ -42,6 +42,18 @@ pub fn resource(token: &mut CleanLockToken) -> Result<Vec<u8>> {
         get_contexts_count(),
     );
 
+    #[cfg(feature = "heap_stats")]
+    let res = {
+        let mut res = res;
+        res.push_str(&crate::allocator::stats_lines());
+        res
+    };
+    #[cfg(feature = "pipe_debug")]
+    let res = {
+        let mut res = res;
+        res.push_str(&crate::scheme::pipe::pipe_debug_lines(token));
+        res
+    };
     Ok(res.into_bytes())
 }
 

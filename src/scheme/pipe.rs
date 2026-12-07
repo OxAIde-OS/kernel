@@ -48,6 +48,12 @@ fn from_raw_id(id: usize) -> (bool, usize) {
 pub fn pipe(token: &mut CleanLockToken) -> Result<(usize, usize)> {
     // Bit 0 is used for WRITE_NOT_READ_BIT
     let id = PIPE_NEXT_ID.fetch_add(2, Ordering::Relaxed);
+    #[cfg(feature = "pipe_debug")]
+    let creator = {
+        let cur = crate::context::current();
+        let c = cur.read(token.token());
+        alloc::format!("{}[pid {} ctx {}]", c.name.as_str(), c.pid, c.debug_id)
+    };
 
     PIPES.write(token.token()).insert(
         id,
@@ -59,6 +65,8 @@ pub fn pipe(token: &mut CleanLockToken) -> Result<(usize, usize)> {
             reader_is_alive: AtomicBool::new(true),
             has_run_dup: AtomicBool::new(false),
             fd_queue: Mutex::new(VecDeque::new()),
+            #[cfg(feature = "pipe_debug")]
+            creator,
         })),
     );
 
@@ -528,4 +536,39 @@ pub struct Pipe {
     writer_is_alive: AtomicBool, // starts set, unset when writer closes
     has_run_dup: AtomicBool,
     fd_queue: Mutex<L1, VecDeque<Arc<LockedFileDescription>>>,
+    /// Who created the pipe (context name, pid) for the pipe_debug listing.
+    #[cfg(feature = "pipe_debug")]
+    creator: alloc::string::String,
+}
+
+/// Summary of the live pipes by creator and which ends are still open (feature `pipe_debug`).
+#[cfg(feature = "pipe_debug")]
+pub fn pipe_debug_lines(token: &mut CleanLockToken) -> alloc::string::String {
+    use alloc::{collections::BTreeMap, format, string::String};
+    let mut groups: BTreeMap<(String, bool, bool), (usize, usize)> = BTreeMap::new();
+    let pipes: alloc::vec::Vec<Arc<Pipe>> = PIPES
+        .read(token.token())
+        .iter()
+        .filter_map(|(_, h)| match h {
+            Handle::Pipe(p) => Some(Arc::clone(p)),
+            _ => None,
+        })
+        .collect();
+    for p in pipes.iter() {
+        {
+            let key = (
+                p.creator.clone(),
+                p.reader_is_alive.load(Ordering::Relaxed),
+                p.writer_is_alive.load(Ordering::Relaxed),
+            );
+            let e = groups.entry(key).or_insert((0, 0));
+            e.0 += 1;
+            e.1 += p.queue.lock(token.token()).len();
+        }
+    }
+    let mut out = String::new();
+    for ((creator, r, w), (n, q)) in groups {
+        out += &format!("pipe_dbg: {n} pipes creator {creator} reader_alive {r} writer_alive {w} queued_bytes {q}\n");
+    }
+    out
 }

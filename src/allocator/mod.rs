@@ -2,6 +2,10 @@ use crate::memory::{KernelMapper, Page, PageFlags, VirtualAddress};
 use rmm::{Flusher, FrameAllocator, PageFlushAll};
 
 pub use self::linked_list::Allocator;
+#[cfg(feature = "heap_stats")]
+pub fn stats_lines() -> alloc::string::String {
+    linked_list::stats::lines()
+}
 mod linked_list;
 
 /// Size of kernel heap

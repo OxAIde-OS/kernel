@@ -118,6 +118,10 @@ preempt_wake = []
 tlb_ipi = []
 # Hang diagnostics (old-tracker#18): TLB stall dump (tlb_ipi path), 3 s lock-spin watchdog, per-CPU breadcrumbs, tick heartbeat + GIC dump
 hang_diag = []
+# Kernel heap allocation counters and latency (calls, ticks, max), exposed in /scheme/sys/stat (old-tracker#27).
+heap_stats = []
+# Live-pipe listing (creator, which ends are alive) in /scheme/sys/stat (old-tracker#27).
+pipe_debug = []
 # preempt_wake split in its two hooks (debugging the hog starvation): syscall exit only / EL0 IRQ exit only.
 preempt_wake_sys = []
 preempt_wake_irq = []
