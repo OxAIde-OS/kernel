@@ -83,6 +83,8 @@ sbi-rt = "0.0.3"
 [features]
 default = [
     "acpi",
+    # exit/exec free the grant frames only after a full TLB invalidation (old-tracker#24)
+    "flush_before_free",
     #"debugger",
     "multi_core",
     "numa",
