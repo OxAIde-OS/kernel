@@ -3275,6 +3275,7 @@ impl<'a, 'addrsp> Flusher<'a, 'addrsp> {
         #[cfg(target_arch = "aarch64")]
         let mut resend_watch: Option<crate::arch::misc::StallWatch> = None;
 
+        PercpuBlock::current().set_crumb(5, affected_cpu_count as u32);
         while self.state.ackword.load(Ordering::SeqCst) < affected_cpu_count {
             PercpuBlock::current().maybe_handle_tlb_shootdown();
             #[cfg(target_arch = "aarch64")]

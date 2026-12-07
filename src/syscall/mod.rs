@@ -62,6 +62,7 @@ pub fn syscall(
     g: usize,
     token: &mut CleanLockToken,
 ) -> usize {
+    PercpuBlock::current().set_crumb(1, a as u32);
     #[inline(always)]
     fn inner(
         a: usize,
@@ -285,6 +286,7 @@ pub fn syscall(
 
     let percpu = PercpuBlock::current();
     percpu.inside_syscall.set(false);
+    percpu.set_crumb(2, 0);
 
     if percpu.switch_internals.being_sigkilled.get() {
         exit_this_context(None, token);

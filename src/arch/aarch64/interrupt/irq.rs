@@ -11,6 +11,7 @@ use crate::{
 
 unsafe fn dispatch() {
     let (raw_iar, hwirq, virq) = irqchip::acknowledge_root();
+    crate::percpu::PercpuBlock::current().set_crumb(7, hwirq);
     if ipi::handle(hwirq, raw_iar) {
         return;
     }

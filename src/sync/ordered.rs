@@ -752,6 +752,8 @@ fn new_spin_watch() -> SpinWatch {
 #[inline(always)]
 fn spin_check(_w: &mut SpinWatch, _what: &str, _loc: &core::panic::Location<'_>) {
     #[cfg(target_arch = "aarch64")]
+    PercpuBlock::current().set_crumb(6, _loc.line());
+    #[cfg(target_arch = "aarch64")]
     if _w.stalled() {
         crate::arch::device::serial::raw_print(format_args!(
             "LOCK SPIN STALL cpu {} in {} called from {}:{}\n",

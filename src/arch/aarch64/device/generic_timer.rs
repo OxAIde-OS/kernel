@@ -213,6 +213,7 @@ pub(crate) fn handle(hwirq: u32, raw_iar: u32, token: &mut CleanLockToken) -> bo
     }
 
     let cpu_id = crate::cpu_id();
+    heartbeat(cpu_id);
 
     if cpu_id == crate::cpu_set::LogicalCpuId::BSP {
         *time::OFFSET.write(token.token()) += config.clk_freq as u128;
@@ -234,4 +235,40 @@ pub(crate) fn handle(hwirq: u32, raw_iar: u32, token: &mut CleanLockToken) -> bo
     }
     context::switch::tick(token);
     true
+}
+
+/// Diagnostic (old-tracker#18): every tick stamps this CPU; if another CPU has not ticked for 3 s, print every CPU's
+/// breadcrumb and tick age through the lock-free UART path (once). A CPU spinning with IRQs masked shows up here.
+fn heartbeat(cpu_id: crate::cpu_set::LogicalCpuId) {
+    use core::sync::atomic::{AtomicBool, Ordering};
+    static REPORTED: AtomicBool = AtomicBool::new(false);
+    let now = unsafe { control_regs::cntvct_el0() };
+    let freq = u64::from(unsafe { control_regs::cntfrq_el0() }).max(1);
+    let me = crate::percpu::PercpuBlock::current();
+    me.last_tick.store(now, Ordering::Relaxed);
+    if REPORTED.load(Ordering::Relaxed) {
+        return;
+    }
+    let mut stale = false;
+    for blk in crate::percpu::all_percpu_blocks() {
+        let t = blk.last_tick.load(Ordering::Relaxed);
+        if blk.cpu_id != cpu_id && t != 0 && now.wrapping_sub(t) > freq * 3 {
+            stale = true;
+        }
+    }
+    if stale && !REPORTED.swap(true, Ordering::AcqRel) {
+        super::serial::raw_print(format_args!("\nHEARTBEAT: cpu {} sees a CPU without ticks for 3 s\n", cpu_id));
+        for blk in crate::percpu::all_percpu_blocks() {
+            let c = blk.crumb.load(Ordering::Relaxed);
+            let t = blk.last_tick.load(Ordering::Relaxed);
+            super::serial::raw_print(format_args!(
+                "  cpu {}: last tick {} ms ago, crumb code {} arg {:#x}, wants_shootdown={}\n",
+                blk.cpu_id,
+                now.wrapping_sub(t) * 1000 / freq,
+                c >> 32,
+                c & 0xffff_ffff,
+                blk.wants_tlb_shootdown.load(Ordering::Relaxed)
+            ));
+        }
+    }
 }

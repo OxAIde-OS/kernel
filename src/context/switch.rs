@@ -206,9 +206,12 @@ pub enum SwitchResult {
 ///   to an idle context.
 pub fn switch(token: &mut CleanLockToken) -> SwitchResult {
     let percpu = PercpuBlock::current();
+    percpu.set_crumb(3, 0);
     let schedule_time = crate::time::monotonic(token);
 
-    switch_inner(percpu, schedule_time, token)
+    let r = switch_inner(percpu, schedule_time, token);
+    PercpuBlock::current().set_crumb(4, 0);
+    r
 }
 fn switch_inner(
     percpu: &PercpuBlock,

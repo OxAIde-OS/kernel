@@ -39,6 +39,9 @@ pub struct PercpuBlock {
     pub new_addrsp_tmp: Cell<Option<Arc<AddrSpaceWrapper>>>,
     pub new_addrsp_guard: Cell<Option<AddrSpaceSwitchReadGuard>>,
     pub wants_tlb_shootdown: AtomicBool,
+    /// Diagnostic (old-tracker#18): last coarse location of this CPU (code << 32 | arg) and its last timer tick.
+    pub crumb: core::sync::atomic::AtomicU64,
+    pub last_tick: core::sync::atomic::AtomicU64,
 
     // TODO: Put mailbox queues here, e.g. for TLB shootdown? Just be sure to 128-byte align it
     // first to avoid cache invalidation.
@@ -142,6 +145,14 @@ pub fn shootdown_tlb_ipi(target: Option<LogicalCpuId>) {
     }
 }
 impl PercpuBlock {
+    /// Diagnostic breadcrumb: where this CPU is (1 syscall a, 2 syscall exit, 3 switch in, 4 switch out, 5 flush wait,
+    /// 6 lock spin line, 7 irq hwirq, 8 idle wfi).
+    #[inline(always)]
+    pub fn set_crumb(&self, code: u32, arg: u32) {
+        self.crumb
+            .store(((code as u64) << 32) | arg as u64, Ordering::Relaxed);
+    }
+
     pub fn maybe_handle_tlb_shootdown(&self) {
         // Plain load first. This runs in tight spin loops; an unconditional
         // swap is a load/store-exclusive pair on CPUs without LSE atomics
@@ -252,6 +263,8 @@ impl PercpuBlock {
             new_addrsp_tmp: Cell::new(None),
             new_addrsp_guard: Cell::new(None),
             wants_tlb_shootdown: AtomicBool::new(false),
+            crumb: core::sync::atomic::AtomicU64::new(0),
+            last_tick: core::sync::atomic::AtomicU64::new(0),
             ptrace_flags: Cell::new(PtraceFlags::empty()),
             ptrace_session: RefCell::new(None),
             inside_syscall: Cell::new(false),

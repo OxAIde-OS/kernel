@@ -26,6 +26,7 @@ pub unsafe fn disable() {
 #[inline(always)]
 pub unsafe fn enable_and_halt() {
     unsafe {
+        crate::percpu::PercpuBlock::current().set_crumb(8, 0);
         asm!("wfi", "msr daifclr, #2", "nop");
     }
 }
