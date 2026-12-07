@@ -1599,6 +1599,11 @@ unsafe impl FrameAllocator for TheFrameAllocator {
     }
 
     unsafe fn free(&mut self, address: PhysicalAddress, count: FrameCount) {
+        // The mapper frees emptied page-table pages here, right after unlinking them: other CPUs may still be
+        // walking them or hold cached walks, so invalidate everywhere (tlbi vmalle1is + dsb ish) before the frame
+        // can be reused (old-tracker#24).
+        #[cfg(target_arch = "aarch64")]
+        <RmmA as rmm::Arch>::invalidate_all();
         unsafe { deallocate_contiguous(Frame::containing(address), count.data()) }
     }
     fn usage(&self) -> FrameUsage {

@@ -351,8 +351,12 @@ unsafe fn unmap_phys_inner<A: Arch>(
                 .any(|e| e.present());
 
             if !is_still_populated {
-                allocator.free_one(subtable.phys());
+                // Unlink the table before it is freed: the old order freed (and so allowed reuse of) the frame
+                // while the parent entry still pointed at it (old-tracker#24). The allocator's `free` is
+                // responsible for the TLB invalidation that must precede reuse.
+                let sub_phys = subtable.phys();
                 table.set_entry(i, PageEntry::new(0, 0));
+                allocator.free_one(sub_phys);
             }
         }
 
