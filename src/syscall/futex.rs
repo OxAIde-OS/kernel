@@ -98,11 +98,20 @@ pub fn futex(
     // Keep the address space locked so we can safely read from the physical address. Unlock it
     // before context switching.
     //
-    // A concurrent fork (AddrSpace::try_clone, write-locked) can write-protect or unmap the page between the
-    // correction below and re-taking the read lock, so translate can fail even though the correction succeeded
-    // (the Pi 4 saw futex EFAULT -> relibc panic under forkstress, old-tracker#32). Retry a bounded number of
-    // times before reporting EFAULT.
+    // A valid user address must never make futex fail. A concurrent fork (AddrSpace::try_clone, write-locked) can
+    // write-protect or unmap the page between the correction and re-taking the read lock, and lazily mapped pages
+    // are not present yet: whenever translate fails, correct the page through the page-fault path (which only
+    // reports a fault for an address that really is invalid) and translate again under the read lock
+    // (old-tracker#32, #28). The bound only guards against a livelock that should not exist.
     let mut attempts = 0u32;
+    let correct = |token: &mut CleanLockToken| {
+        crate::context::memory::try_correcting_page_tables(page, AccessMode::Write, token).map_err(
+            |err| match err {
+                crate::context::memory::PfError::Oom => Error::new(ENOMEM),
+                _ => Error::new(EFAULT),
+            },
+        )
+    };
     let (addr_space_guard, target_physaddr) = loop {
         let addr_space_guard = current_addrsp.acquire_read(token.downgrade());
         let needs_correction = match addr_space_guard.grants.contains(page) {
@@ -112,12 +121,7 @@ pub fn futex(
 
         let addr_space_guard = if needs_correction {
             drop(addr_space_guard);
-            crate::context::memory::try_correcting_page_tables(page, AccessMode::Write, token)
-                .map_err(|err| match err {
-                    crate::context::memory::PfError::Oom => Error::new(ENOMEM),
-                    crate::context::memory::PfError::Segv => Error::new(EFAULT),
-                    _ => Error::new(EFAULT),
-                })?;
+            correct(token)?;
             current_addrsp.acquire_read(token.downgrade())
         } else {
             addr_space_guard
@@ -125,9 +129,12 @@ pub fn futex(
 
         match validate_and_translate_virt(&addr_space_guard, target_virtaddr) {
             Some(phys) => break (addr_space_guard, phys),
-            None if needs_correction && attempts < 64 => {
+            None if attempts < 100_000 => {
                 attempts += 1;
                 drop(addr_space_guard);
+                if !needs_correction {
+                    correct(token)?;
+                }
                 continue;
             }
             None => return Err(Error::new(EFAULT)),
