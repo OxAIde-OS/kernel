@@ -323,7 +323,9 @@ impl<L: Level, T> Mutex<L, T> {
             let mut sw = new_spin_watch();
 
             loop {
-                match self.inner.try_lock() {
+                // Test-and-test-and-set (old-tracker#32): never start an exclusive/RMW attempt while the lock
+                // looks taken; on Cortex-A53/A72 (no LSE) failed attempts clear other cores' reservations.
+                match (if self.inner.is_locked() { None } else { self.inner.try_lock() }) {
                     Some(inner) => {
                         self.hold.note_w(core::panic::Location::caller());
                         break inner;
@@ -361,7 +363,7 @@ impl<L: Level, T> Mutex<L, T> {
         &'a self,
         lock_token: LockToken<'a, LP>,
     ) -> Option<MutexGuard<'a, L, T>> {
-        self.inner.try_lock().inspect(|_| self.hold.note_w(core::panic::Location::caller())).map(|inner| MutexGuard {
+        (if self.inner.is_locked() { None } else { self.inner.try_lock() }).inspect(|_| self.hold.note_w(core::panic::Location::caller())).map(|inner| MutexGuard {
             inner,
             lock_token: LockToken::downgraded(lock_token),
         })
@@ -479,7 +481,7 @@ impl<L: Level, T> RwLock<L, T> {
             let my_percpu = PercpuBlock::current();
             let mut sw = new_spin_watch();
             loop {
-                match self.inner.try_write() {
+                match (if self.inner.writer_count() != 0 || self.inner.reader_count() != 0 { None } else { self.inner.try_write() }) {
                     Some(inner) => {
                         self.hold.note_w(core::panic::Location::caller());
                         break inner;
@@ -525,7 +527,7 @@ impl<L: Level, T> RwLock<L, T> {
             let my_percpu = PercpuBlock::current();
             let mut sw = new_spin_watch();
             loop {
-                match self.inner.try_read() {
+                match (if self.inner.writer_count() != 0 { None } else { self.inner.try_read() }) {
                     Some(inner) => {
                         self.hold.note_r(core::panic::Location::caller());
                         break inner;
@@ -562,7 +564,7 @@ impl<L: Level, T> RwLock<L, T> {
             let my_percpu = PercpuBlock::current();
             let mut sw = new_spin_watch();
             loop {
-                match self.inner.try_upgradeable_read() {
+                match (if self.inner.writer_count() != 0 { None } else { self.inner.try_upgradeable_read() }) {
                     Some(inner) => {
                         self.hold.note_r(core::panic::Location::caller());
                         break inner;
@@ -593,6 +595,9 @@ impl<L: Level, T> RwLock<L, T> {
         &'a self,
         lock_token: LockToken<'a, LP>,
     ) -> Option<RwLockReadGuard<'a, L, T>> {
+        if self.inner.writer_count() != 0 {
+            return None;
+        }
         let inner = self.inner.try_read()?;
         self.hold.note_r(core::panic::Location::caller());
         Some(RwLockReadGuard {
@@ -606,6 +611,9 @@ impl<L: Level, T> RwLock<L, T> {
         &'a self,
         lock_token: LockToken<'a, LP>,
     ) -> Option<RwLockWriteGuard<'a, L, T>> {
+        if self.inner.writer_count() != 0 || self.inner.reader_count() != 0 {
+            return None;
+        }
         let inner = self.inner.try_write()?;
         self.hold.note_w(core::panic::Location::caller());
         Some(RwLockWriteGuard {
@@ -622,7 +630,7 @@ impl<L: Level, T> RwLock<L, T> {
         let my_percpu = PercpuBlock::current();
             let mut sw = new_spin_watch();
         loop {
-            match self.inner.try_write() {
+            match (if self.inner.writer_count() != 0 || self.inner.reader_count() != 0 { None } else { self.inner.try_write() }) {
                 Some(guard) => {
                     core::mem::forget(guard);
                     self.hold.note_w(core::panic::Location::caller());
@@ -656,6 +664,9 @@ impl<L: Level, T> RwLock<L, T> {
     // Unsafe due to not using token, currently required by context::switch
     #[track_caller]
     pub unsafe fn try_write_arc(self: &Arc<Self>) -> Option<ArcRwLockWriteGuard<L, T>> {
+        if self.inner.writer_count() != 0 || self.inner.reader_count() != 0 {
+            return None;
+        }
         let guard = self.inner.try_write()?;
         self.hold.note_w(core::panic::Location::caller());
         core::mem::forget(guard);
