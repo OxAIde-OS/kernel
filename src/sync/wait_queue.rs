@@ -9,6 +9,9 @@ use crate::{
     },
 };
 
+/// Most items one `receive_into_user` moves out of the queue per call.
+const MAX_RECEIVE_BATCH: usize = 128;
+
 #[derive(Debug)]
 pub struct WaitQueue<T> {
     inner: Mutex<L2, VecDeque<T>>,
@@ -32,6 +35,9 @@ impl<T> WaitQueue<T> {
         reason: &'static str,
         token: &mut CleanLockToken,
     ) -> Result<usize> {
+        // Allocated before taking the queue lock.
+        let cap = core::cmp::min(buf.len() / size_of::<T>(), MAX_RECEIVE_BATCH);
+        let mut items: alloc::vec::Vec<T> = alloc::vec::Vec::with_capacity(cap);
         loop {
             let inner = self.inner.lock(token.token());
             let (mut inner, mut token) = inner.into_split();
@@ -56,21 +62,34 @@ impl<T> WaitQueue<T> {
                 }
             }
 
-            let (s1, s2) = inner.as_slices();
-            let s1_bytes =
-                unsafe { core::slice::from_raw_parts(s1.as_ptr().cast::<u8>(), size_of_val(s1)) };
-            let s2_bytes =
-                unsafe { core::slice::from_raw_parts(s2.as_ptr().cast::<u8>(), size_of_val(s2)) };
-
-            let mut bytes_copied = buf.copy_common_bytes_from_slice(s1_bytes)?;
-
-            if let Some(buf_for_s2) = buf.advance(s1_bytes.len()) {
-                bytes_copied += buf_for_s2.copy_common_bytes_from_slice(s2_bytes)?;
+            // Never copy to user memory under the queue lock (old-tracker#32, #28): the copy can page-fault, and
+            // the fault handler then needs the address-space lock, while every sender spins on this lock. Move
+            // the items out first, drop the lock, copy, and put the items back if the copy fails.
+            let n = core::cmp::min(inner.len(), cap);
+            if n == 0 {
+                return Ok(0);
             }
+            items.extend(inner.drain(..n));
+            drop(inner);
+            drop(token);
 
-            let _ = inner.drain(..bytes_copied / size_of::<T>());
-
-            return Ok(bytes_copied);
+            let bytes = unsafe {
+                core::slice::from_raw_parts(items.as_ptr().cast::<u8>(), items.len() * size_of::<T>())
+            };
+            match buf.copy_common_bytes_from_slice(bytes) {
+                Ok(bytes_copied) => {
+                    debug_assert_eq!(bytes_copied, bytes.len());
+                    return Ok(bytes_copied);
+                }
+                Err(e) => {
+                    let mut token = unsafe { CleanLockToken::new() };
+                    let mut inner = self.inner.lock(token.token());
+                    for item in items.into_iter().rev() {
+                        inner.push_front(item);
+                    }
+                    return Err(e);
+                }
+            }
         }
         // send() wakes one waiter. If that was us and a signal interrupted
         // us at the same time, hand the wake-up on so the queued item isn't
