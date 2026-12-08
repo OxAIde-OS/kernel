@@ -416,6 +416,10 @@ impl<'a, L: Level, T: ?Sized + 'a> core::ops::DerefMut for MutexGuard<'a, L, T> 
 #[derive(Debug)]
 pub struct RwLock<L: Level, T> {
     inner: spin::RwLock<T>,
+    /// Writers currently spinning for the lock. New readers hold back while it is non-zero (bounded), so a stream
+    /// of short read sections (futex calls on a shared address space) cannot starve a page-fault writer forever
+    /// (old-tracker#32).
+    waiting_writers: core::sync::atomic::AtomicU32,
     hold: HoldInfo,
     _phantom: PhantomData<L>,
 }
@@ -423,6 +427,7 @@ pub struct RwLock<L: Level, T> {
 impl<L: Level, T: Default> Default for RwLock<L, T> {
     fn default() -> Self {
         Self {
+            waiting_writers: core::sync::atomic::AtomicU32::new(0),
             hold: HoldInfo::new(),
             inner: Default::default(),
             _phantom: Default::default(),
@@ -445,6 +450,7 @@ impl<L: Level, T> RwLock<L, T> {
     pub const fn new(val: T) -> Self {
         Self {
             inner: spin::RwLock::new(val),
+            waiting_writers: core::sync::atomic::AtomicU32::new(0),
             hold: HoldInfo::new(),
             _phantom: PhantomData,
         }
@@ -480,9 +486,11 @@ impl<L: Level, T> RwLock<L, T> {
             let mut i = DEADLOCK_SPIN_CAP;
             let my_percpu = PercpuBlock::current();
             let mut sw = new_spin_watch();
+            self.waiting_writers.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
             loop {
                 match (if self.inner.writer_count() != 0 || self.inner.reader_count() != 0 { None } else { self.inner.try_write() }) {
                     Some(inner) => {
+                        self.waiting_writers.fetch_sub(1, core::sync::atomic::Ordering::Relaxed);
                         self.hold.note_w(core::panic::Location::caller());
                         break inner;
                     }
@@ -526,7 +534,14 @@ impl<L: Level, T> RwLock<L, T> {
             let mut i = DEADLOCK_SPIN_CAP;
             let my_percpu = PercpuBlock::current();
             let mut sw = new_spin_watch();
+            let mut patience = 50_000u32;
             loop {
+                if patience > 0 && self.waiting_writers.load(core::sync::atomic::Ordering::Relaxed) != 0 {
+                    patience -= 1;
+                    my_percpu.maybe_handle_tlb_shootdown();
+                    core::hint::spin_loop();
+                    continue;
+                }
                 match (if self.inner.writer_count() != 0 { None } else { self.inner.try_read() }) {
                     Some(inner) => {
                         self.hold.note_r(core::panic::Location::caller());
