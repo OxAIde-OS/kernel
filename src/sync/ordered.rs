@@ -193,15 +193,101 @@ impl CleanLockToken {
 #[derive(Debug)]
 pub struct Mutex<L: Level, T> {
     inner: spin::Mutex<T>,
+    hold: HoldInfo,
     _phantom: PhantomData<L>,
 }
 
 impl<L: Level, T: Default> Default for Mutex<L, T> {
     fn default() -> Self {
         Self {
+            hold: HoldInfo::new(),
             inner: Default::default(),
             _phantom: Default::default(),
         }
+    }
+}
+
+/// With feature `hang_diag` every ordered lock remembers where it was last acquired for writing and for reading (call
+/// site, CPU, that CPU's breadcrumb and the time), so the 3 s spin watchdog can say who holds the lock it waits for
+/// (old-tracker#28). Zero-sized without the feature.
+#[derive(Debug, Default)]
+pub struct HoldInfo {
+    #[cfg(feature = "hang_diag")]
+    w: HoldRec,
+    #[cfg(feature = "hang_diag")]
+    r: HoldRec,
+}
+#[cfg(feature = "hang_diag")]
+#[derive(Debug, Default)]
+struct HoldRec {
+    loc: core::sync::atomic::AtomicUsize,
+    tag: core::sync::atomic::AtomicU64,
+    ts: core::sync::atomic::AtomicU64,
+}
+impl HoldInfo {
+    pub const fn new() -> Self {
+        Self {
+            #[cfg(feature = "hang_diag")]
+            w: HoldRec {
+                loc: core::sync::atomic::AtomicUsize::new(0),
+                tag: core::sync::atomic::AtomicU64::new(0),
+                ts: core::sync::atomic::AtomicU64::new(0),
+            },
+            #[cfg(feature = "hang_diag")]
+            r: HoldRec {
+                loc: core::sync::atomic::AtomicUsize::new(0),
+                tag: core::sync::atomic::AtomicU64::new(0),
+                ts: core::sync::atomic::AtomicU64::new(0),
+            },
+        }
+    }
+    #[cfg(feature = "hang_diag")]
+    #[inline]
+    fn note(rec: &HoldRec, loc: &'static core::panic::Location<'static>) {
+        use core::sync::atomic::Ordering::Relaxed;
+        let p = PercpuBlock::current();
+        rec.loc.store(loc as *const _ as usize, Relaxed);
+        rec.tag
+            .store(((p.cpu_id.get() as u64) << 48) | (p.crumb.load(Relaxed) & 0xffff_ffff_ffff), Relaxed);
+        #[cfg(target_arch = "aarch64")]
+        rec.ts
+            .store(unsafe { crate::arch::device::cpu::registers::control_regs::cntvct_el0() }, Relaxed);
+    }
+    #[inline(always)]
+    pub fn note_w(&self, _loc: &'static core::panic::Location<'static>) {
+        #[cfg(feature = "hang_diag")]
+        Self::note(&self.w, _loc);
+    }
+    #[inline(always)]
+    pub fn note_r(&self, _loc: &'static core::panic::Location<'static>) {
+        #[cfg(feature = "hang_diag")]
+        Self::note(&self.r, _loc);
+    }
+    /// "file:line by cpu N (crumb code/arg) T ms ago" for the last write and read acquisition.
+    #[cfg(all(feature = "hang_diag", target_arch = "aarch64"))]
+    pub fn describe(&self) -> alloc::string::String {
+        use alloc::{format, string::String};
+        use core::sync::atomic::Ordering::Relaxed;
+        let now = unsafe { crate::arch::device::cpu::registers::control_regs::cntvct_el0() };
+        let freq = u64::from(unsafe { crate::arch::device::cpu::registers::control_regs::cntfrq_el0() }).max(1);
+        let one = |name: &str, r: &HoldRec| -> String {
+            let l = r.loc.load(Relaxed);
+            if l == 0 {
+                return format!("{name}: never");
+            }
+            let loc = unsafe { &*(l as *const core::panic::Location<'static>) };
+            let t = r.tag.load(Relaxed);
+            format!(
+                "{name}: {}:{} by cpu {} (crumb {}/{:#x}) {} ms ago",
+                loc.file(),
+                loc.line(),
+                t >> 48,
+                (t >> 32) & 0xffff,
+                t & 0xffff_ffff,
+                now.saturating_sub(r.ts.load(Relaxed)) * 1000 / freq
+            )
+        };
+        format!("{}; {}", one("last write-acquired", &self.w), one("last read-acquired", &self.r))
     }
 }
 
@@ -215,6 +301,7 @@ impl<L: Level, T> Mutex<L, T> {
     pub const fn new(val: T) -> Self {
         Self {
             inner: spin::Mutex::new(val),
+            hold: HoldInfo::new(),
             _phantom: PhantomData,
         }
     }
@@ -237,10 +324,13 @@ impl<L: Level, T> Mutex<L, T> {
 
             loop {
                 match self.inner.try_lock() {
-                    Some(inner) => break inner,
+                    Some(inner) => {
+                        self.hold.note_w(core::panic::Location::caller());
+                        break inner;
+                    }
                     None => {
                         my_percpu.maybe_handle_tlb_shootdown();
-                        spin_check(&mut sw, "lock", core::panic::Location::caller());
+                        spin_check(&mut sw, "lock", core::panic::Location::caller(), &self.hold);
                         core::hint::spin_loop();
                         #[cfg(feature = "busy_panic")]
                         {
@@ -266,11 +356,12 @@ impl<L: Level, T> Mutex<L, T> {
     /// guard is dropped.
     ///
     /// This function does not block.
+    #[track_caller]
     pub fn try_lock<'a, LP: Lower<L> + 'a>(
         &'a self,
         lock_token: LockToken<'a, LP>,
     ) -> Option<MutexGuard<'a, L, T>> {
-        self.inner.try_lock().map(|inner| MutexGuard {
+        self.inner.try_lock().inspect(|_| self.hold.note_w(core::panic::Location::caller())).map(|inner| MutexGuard {
             inner,
             lock_token: LockToken::downgraded(lock_token),
         })
@@ -323,12 +414,14 @@ impl<'a, L: Level, T: ?Sized + 'a> core::ops::DerefMut for MutexGuard<'a, L, T> 
 #[derive(Debug)]
 pub struct RwLock<L: Level, T> {
     inner: spin::RwLock<T>,
+    hold: HoldInfo,
     _phantom: PhantomData<L>,
 }
 
 impl<L: Level, T: Default> Default for RwLock<L, T> {
     fn default() -> Self {
         Self {
+            hold: HoldInfo::new(),
             inner: Default::default(),
             _phantom: Default::default(),
         }
@@ -350,6 +443,7 @@ impl<L: Level, T> RwLock<L, T> {
     pub const fn new(val: T) -> Self {
         Self {
             inner: spin::RwLock::new(val),
+            hold: HoldInfo::new(),
             _phantom: PhantomData,
         }
     }
@@ -386,10 +480,13 @@ impl<L: Level, T> RwLock<L, T> {
             let mut sw = new_spin_watch();
             loop {
                 match self.inner.try_write() {
-                    Some(inner) => break inner,
+                    Some(inner) => {
+                        self.hold.note_w(core::panic::Location::caller());
+                        break inner;
+                    }
                     None => {
                         my_percpu.maybe_handle_tlb_shootdown();
-                        spin_check(&mut sw, "write", core::panic::Location::caller());
+                        spin_check(&mut sw, "write", core::panic::Location::caller(), &self.hold);
                         core::hint::spin_loop();
                         #[cfg(feature = "busy_panic")]
                         {
@@ -429,10 +526,13 @@ impl<L: Level, T> RwLock<L, T> {
             let mut sw = new_spin_watch();
             loop {
                 match self.inner.try_read() {
-                    Some(inner) => break inner,
+                    Some(inner) => {
+                        self.hold.note_r(core::panic::Location::caller());
+                        break inner;
+                    }
                     None => {
                         my_percpu.maybe_handle_tlb_shootdown();
-                        spin_check(&mut sw, "read", core::panic::Location::caller());
+                        spin_check(&mut sw, "read", core::panic::Location::caller(), &self.hold);
                         core::hint::spin_loop();
                         #[cfg(feature = "busy_panic")]
                         {
@@ -463,10 +563,13 @@ impl<L: Level, T> RwLock<L, T> {
             let mut sw = new_spin_watch();
             loop {
                 match self.inner.try_upgradeable_read() {
-                    Some(inner) => break inner,
+                    Some(inner) => {
+                        self.hold.note_r(core::panic::Location::caller());
+                        break inner;
+                    }
                     None => {
                         my_percpu.maybe_handle_tlb_shootdown();
-                        spin_check(&mut sw, "upgradeable_read", core::panic::Location::caller());
+                        spin_check(&mut sw, "upgradeable_read", core::panic::Location::caller(), &self.hold);
                         core::hint::spin_loop();
                         #[cfg(feature = "busy_panic")]
                         {
@@ -485,22 +588,26 @@ impl<L: Level, T> RwLock<L, T> {
         }
     }
 
+    #[track_caller]
     pub fn try_read<'a, LP: Lower<L> + 'a>(
         &'a self,
         lock_token: LockToken<'a, LP>,
     ) -> Option<RwLockReadGuard<'a, L, T>> {
         let inner = self.inner.try_read()?;
+        self.hold.note_r(core::panic::Location::caller());
         Some(RwLockReadGuard {
             inner,
             lock_token: LockToken::downgraded(lock_token),
         })
     }
 
+    #[track_caller]
     pub fn try_write<'a, LP: Lower<L> + 'a>(
         &'a self,
         lock_token: LockToken<'a, LP>,
     ) -> Option<RwLockWriteGuard<'a, L, T>> {
         let inner = self.inner.try_write()?;
+        self.hold.note_w(core::panic::Location::caller());
         Some(RwLockWriteGuard {
             inner,
             lock_token: LockToken::downgraded(lock_token),
@@ -518,6 +625,7 @@ impl<L: Level, T> RwLock<L, T> {
             match self.inner.try_write() {
                 Some(guard) => {
                     core::mem::forget(guard);
+                    self.hold.note_w(core::panic::Location::caller());
                     return ArcRwLockWriteGuard {
                         rwlock: self.clone(),
                     };
@@ -530,7 +638,7 @@ impl<L: Level, T> RwLock<L, T> {
                     // through (Raspberry Pi 4 hung in early userspace).
                     while self.inner.writer_count() != 0 || self.inner.reader_count() != 0 {
                         my_percpu.maybe_handle_tlb_shootdown();
-                        spin_check(&mut sw, "write_arc", core::panic::Location::caller());
+                        spin_check(&mut sw, "write_arc", core::panic::Location::caller(), &self.hold);
                         core::hint::spin_loop();
                         #[cfg(feature = "busy_panic")]
                         {
@@ -546,8 +654,10 @@ impl<L: Level, T> RwLock<L, T> {
     }
 
     // Unsafe due to not using token, currently required by context::switch
+    #[track_caller]
     pub unsafe fn try_write_arc(self: &Arc<Self>) -> Option<ArcRwLockWriteGuard<L, T>> {
         let guard = self.inner.try_write()?;
+        self.hold.note_w(core::panic::Location::caller());
         core::mem::forget(guard);
         Some(ArcRwLockWriteGuard {
             rwlock: self.clone(),
@@ -750,17 +860,18 @@ fn new_spin_watch() -> SpinWatch {
 
 /// Diagnostic: report (once, lock-free) a lock spin that runs for 3 s, with the caller's source location.
 #[inline(always)]
-fn spin_check(_w: &mut SpinWatch, _what: &str, _loc: &core::panic::Location<'_>) {
+fn spin_check(_w: &mut SpinWatch, _what: &str, _loc: &core::panic::Location<'_>, _hold: &HoldInfo) {
     #[cfg(all(target_arch = "aarch64", feature = "hang_diag"))]
     PercpuBlock::current().set_crumb(6, _loc.line());
     #[cfg(all(target_arch = "aarch64", feature = "hang_diag"))]
     if _w.stalled() {
         crate::arch::device::serial::raw_print(format_args!(
-            "LOCK SPIN STALL cpu {} in {} called from {}:{}\n",
+            "LOCK SPIN STALL cpu {} in {} called from {}:{}; {}\n",
             crate::cpu_id(),
             _what,
             _loc.file(),
-            _loc.line()
+            _loc.line(),
+            _hold.describe()
         ));
     }
 }
