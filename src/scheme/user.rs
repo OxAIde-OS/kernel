@@ -458,10 +458,10 @@ impl UserInner {
                 src: None,
                 dst: None,
             },
-            span: {
-                let (first_page, page_count, _offset) = page_range_containing(base, len);
-                PageSpan::new(first_page, page_count)
-            },
+            // Exactly the one page mapped above. (It used to be derived from `len`: an empty tail, e.g. the empty
+            // path of dup(fd, ""), gave an empty span, so release never unmapped the pinned page and the grant
+            // leaked in the scheme daemon's address space, old-tracker#27.)
+            span: PageSpan::new(dst_page, 1),
             addrsp: Some(dst_addr_space),
         })
     }
