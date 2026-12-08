@@ -120,6 +120,13 @@ tlb_ipi = []
 hang_diag = []
 # Kernel heap allocation counters and latency (calls, ticks, max), exposed in /scheme/sys/stat (old-tracker#27).
 heap_stats = []
+# With heap_stats: remember the allocation call site of blocks in (704, 736] and (800, 832] bytes and report live blocks
+# per site in /scheme/sys/stat (old-tracker#27, finding what leaks).
+heap_sites = ["heap_stats"]
+# Size-class free lists in front of the first-fit kernel heap: allocations <= 512 bytes are served from per-class LIFO
+# lists (blocks are recycled, never returned to the heap), so their cost no longer depends on how fragmented the
+# heap is (old-tracker#27).
+heap_sizeclass = []
 # Live-pipe listing (creator, which ends are alive) in /scheme/sys/stat (old-tracker#27).
 pipe_debug = []
 # preempt_wake split in its two hooks (debugging the hog starvation): syscall exit only / EL0 IRQ exit only.
