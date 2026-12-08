@@ -97,27 +97,42 @@ pub fn futex(
 
     // Keep the address space locked so we can safely read from the physical address. Unlock it
     // before context switching.
-    let addr_space_guard = current_addrsp.acquire_read(token.downgrade());
-    let needs_correction = match addr_space_guard.grants.contains(page) {
-        Some((_, info)) => matches!(info.provider, Provider::Allocated { .. }),
-        None => false,
-    };
+    //
+    // A concurrent fork (AddrSpace::try_clone, write-locked) can write-protect or unmap the page between the
+    // correction below and re-taking the read lock, so translate can fail even though the correction succeeded
+    // (the Pi 4 saw futex EFAULT -> relibc panic under forkstress, old-tracker#32). Retry a bounded number of
+    // times before reporting EFAULT.
+    let mut attempts = 0u32;
+    let (addr_space_guard, target_physaddr) = loop {
+        let addr_space_guard = current_addrsp.acquire_read(token.downgrade());
+        let needs_correction = match addr_space_guard.grants.contains(page) {
+            Some((_, info)) => matches!(info.provider, Provider::Allocated { .. }),
+            None => false,
+        };
 
-    let addr_space_guard = if needs_correction {
-        drop(addr_space_guard);
-        crate::context::memory::try_correcting_page_tables(page, AccessMode::Write, token)
-            .map_err(|err| match err {
-                crate::context::memory::PfError::Oom => Error::new(ENOMEM),
-                crate::context::memory::PfError::Segv => Error::new(EFAULT),
-                _ => Error::new(EFAULT),
-            })?;
-        current_addrsp.acquire_read(token.downgrade())
-    } else {
-        addr_space_guard
-    };
+        let addr_space_guard = if needs_correction {
+            drop(addr_space_guard);
+            crate::context::memory::try_correcting_page_tables(page, AccessMode::Write, token)
+                .map_err(|err| match err {
+                    crate::context::memory::PfError::Oom => Error::new(ENOMEM),
+                    crate::context::memory::PfError::Segv => Error::new(EFAULT),
+                    _ => Error::new(EFAULT),
+                })?;
+            current_addrsp.acquire_read(token.downgrade())
+        } else {
+            addr_space_guard
+        };
 
-    let target_physaddr = validate_and_translate_virt(&addr_space_guard, target_virtaddr)
-        .ok_or(Error::new(EFAULT))?;
+        match validate_and_translate_virt(&addr_space_guard, target_virtaddr) {
+            Some(phys) => break (addr_space_guard, phys),
+            None if needs_correction && attempts < 64 => {
+                attempts += 1;
+                drop(addr_space_guard);
+                continue;
+            }
+            None => return Err(Error::new(EFAULT)),
+        }
+    };
 
     match op {
         // TODO: FUTEX_WAIT_MULTIPLE?
