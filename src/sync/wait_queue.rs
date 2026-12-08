@@ -10,7 +10,7 @@ use crate::{
 };
 
 /// Most items one `receive_into_user` moves out of the queue per call.
-const MAX_RECEIVE_BATCH: usize = 128;
+const MAX_RECEIVE_BATCH: usize = 16;
 
 #[derive(Debug)]
 pub struct WaitQueue<T> {
@@ -35,9 +35,8 @@ impl<T> WaitQueue<T> {
         reason: &'static str,
         token: &mut CleanLockToken,
     ) -> Result<usize> {
-        // Allocated before taking the queue lock.
         let cap = core::cmp::min(buf.len() / size_of::<T>(), MAX_RECEIVE_BATCH);
-        let mut items: alloc::vec::Vec<T> = alloc::vec::Vec::with_capacity(cap);
+        let mut items: arrayvec::ArrayVec<T, MAX_RECEIVE_BATCH> = arrayvec::ArrayVec::new();
         loop {
             let inner = self.inner.lock(token.token());
             let (mut inner, mut token) = inner.into_split();
@@ -73,22 +72,47 @@ impl<T> WaitQueue<T> {
             drop(inner);
             drop(token);
 
-            let bytes = unsafe {
-                core::slice::from_raw_parts(items.as_ptr().cast::<u8>(), items.len() * size_of::<T>())
-            };
-            match buf.copy_common_bytes_from_slice(bytes) {
-                Ok(bytes_copied) => {
-                    debug_assert_eq!(bytes_copied, bytes.len());
-                    return Ok(bytes_copied);
-                }
-                Err(e) => {
-                    let mut token = unsafe { CleanLockToken::new() };
-                    let mut inner = self.inner.lock(token.token());
-                    for item in items.into_iter().rev() {
-                        inner.push_front(item);
+            // Keep filling the caller's buffer, one small chunk at a time, until the queue is empty or the buffer
+            // is full: a daemon reads once per wake-up and relies on getting everything that is pending, and send()
+            // wakes only one receiver per item.
+            let mut total = 0usize;
+            let mut dst = buf;
+            loop {
+                let bytes = unsafe {
+                    core::slice::from_raw_parts(
+                        items.as_ptr().cast::<u8>(),
+                        items.len() * size_of::<T>(),
+                    )
+                };
+                match dst.copy_common_bytes_from_slice(bytes) {
+                    Ok(copied) => {
+                        total += copied;
+                        items.clear();
+                        match dst.advance(copied) {
+                            Some(d) if !d.is_empty() => dst = d,
+                            _ => return Ok(total),
+                        }
                     }
-                    return Err(e);
+                    Err(e) => {
+                        let mut token = unsafe { CleanLockToken::new() };
+                        let mut inner = self.inner.lock(token.token());
+                        while let Some(item) = items.pop() {
+                            inner.push_front(item);
+                        }
+                        return if total > 0 { Ok(total) } else { Err(e) };
+                    }
                 }
+                let cap2 = core::cmp::min(dst.len() / size_of::<T>(), MAX_RECEIVE_BATCH);
+                if cap2 == 0 {
+                    return Ok(total);
+                }
+                let mut token = unsafe { CleanLockToken::new() };
+                let mut inner = self.inner.lock(token.token());
+                let n = core::cmp::min(inner.len(), cap2);
+                if n == 0 {
+                    return Ok(total);
+                }
+                items.extend(inner.drain(..n));
             }
         }
         // send() wakes one waiter. If that was us and a signal interrupted
