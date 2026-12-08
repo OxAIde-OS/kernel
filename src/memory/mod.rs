@@ -1442,6 +1442,67 @@ fn get_free_alloc_page_info(frame: Frame) -> PageInfoFree<'static> {
 
 pub struct Segv;
 
+// #32 breadcrumbs (aarch64 only, tiny): last `correct_once` exit branch per CPU, and a per-CPU run length of
+// consecutive user faults at the same (address space, page, access). Logged once at 1000 with the raw serial print.
+#[repr(align(128))]
+struct PfSlot {
+    branch: core::sync::atomic::AtomicU8,
+    key: core::sync::atomic::AtomicUsize,
+    run: core::sync::atomic::AtomicUsize,
+}
+static PF: [PfSlot; 16] = [const {
+    PfSlot {
+        branch: core::sync::atomic::AtomicU8::new(0),
+        key: core::sync::atomic::AtomicUsize::new(0),
+        run: core::sync::atomic::AtomicUsize::new(0),
+    }
+}; 16];
+
+#[inline(always)]
+pub fn pf_branch(n: u8) {
+    PF[crate::cpu_id().get() as usize & 15].branch.store(n, core::sync::atomic::Ordering::Relaxed);
+}
+
+/// A persistent Ok(None) from `correct_once` retries inside the kernel: report at 1000, then every 100000.
+pub fn pf_retry(retries: usize) {
+    if retries == 1000 || retries % 100_000 == 0 {
+        #[cfg(target_arch = "aarch64")]
+        crate::arch::device::serial::raw_print(format_args!(
+            "PF-RETRY cpu {} retries {} branch {}\n",
+            crate::cpu_id().get(),
+            retries,
+            PF[crate::cpu_id().get() as usize & 15].branch.load(core::sync::atomic::Ordering::Relaxed)
+        ));
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+fn pf_track(page: usize, write: bool, fetch: bool) {
+    use core::sync::atomic::Ordering::Relaxed;
+    let cpu = crate::cpu_id().get() as usize & 15;
+    let ttbr0: usize;
+    unsafe { core::arch::asm!("mrs {0}, ttbr0_el1", out(reg) ttbr0) };
+    let key = page ^ ttbr0.rotate_left(17) ^ ((write as usize) << 1) ^ (fetch as usize);
+    if PF[cpu].key.load(Relaxed) == key {
+        let n = PF[cpu].run.load(Relaxed) + 1;
+        PF[cpu].run.store(n, Relaxed);
+        if n == 1000 || n % 100_000 == 0 {
+            let (esr, far): (usize, usize);
+            unsafe {
+                core::arch::asm!("mrs {0}, esr_el1", "mrs {1}, far_el1", out(reg) esr, out(reg) far)
+            };
+            crate::arch::device::serial::raw_print(format_args!(
+                "PF-LOOP cpu {} run {} page {:#x} ttbr0 {:#x} write {} fetch {} esr {:#x} far {:#x} branch {}\n",
+                cpu, n, page, ttbr0, write, fetch, esr, far, PF[cpu].branch.load(Relaxed)
+            ));
+        }
+    } else {
+        PF[cpu].key.store(key, Relaxed);
+        PF[cpu].run.store(0, Relaxed);
+    }
+}
+
+
 bitflags! {
     /// Arch-generic page fault flags, modeled after x86's error code.
     ///
@@ -1480,6 +1541,11 @@ pub fn page_fault_handler(
     let caused_by_write = code.contains(GenericPfFlags::INVOLVED_WRITE);
     let caused_by_instr_fetch = code.contains(GenericPfFlags::INSTR_NOT_DATA);
     let is_usercopy = usercopy_region.contains(&stack.ip());
+
+    #[cfg(target_arch = "aarch64")]
+    if address_is_user {
+        pf_track(faulting_page.start_address().data(), caused_by_write, caused_by_instr_fetch);
+    }
 
     let mode = match (caused_by_write, caused_by_instr_fetch) {
         (true, false) => AccessMode::Write,

@@ -2681,10 +2681,13 @@ struct PageFaultCtx<'a> {
 
 impl<'a> PageFaultCtx<'a> {
     fn correct(self, token: &mut CleanLockToken) -> Result<PageFlush<RmmA>, PfError> {
+        let mut retries = 0usize;
         loop {
             if let Some(res) = self.correct_once(token)? {
                 return Ok(res);
             }
+            retries += 1;
+            crate::memory::pf_retry(retries);
         }
     }
     fn correct_once(self, token: &mut CleanLockToken) -> Result<Option<PageFlush<RmmA>>, PfError> {
@@ -2797,6 +2800,7 @@ impl<'a> PageFaultCtx<'a> {
         let new_flags = grant_flags.write(grant_flags.has_write() && allow_writable);
         let res = self.map_frame(&mut addr_space, frame, new_flags)?;
         drop(flusher);
+        crate::memory::pf_branch(6);
         Ok(Some(res))
     }
 
@@ -2825,10 +2829,12 @@ impl<'a> PageFaultCtx<'a> {
             ..
         } = grant_info.provider
         else {
+            crate::memory::pf_branch(1);
             return Ok(None);
         };
 
         if !Arc::ptr_eq(cur_foreign, foreign_address_space) {
+            crate::memory::pf_branch(2);
             return Ok(None);
         }
 
@@ -2843,6 +2849,7 @@ impl<'a> PageFaultCtx<'a> {
                 AccessMode::InstrFetch => cur_flags.has_execute(),
             } {
                 // already mapped
+                crate::memory::pf_branch(3);
                 return Ok(Some(PageFlush::new(self.faulting_page.start_address())));
             }
         }
@@ -2862,6 +2869,7 @@ impl<'a> PageFaultCtx<'a> {
                     // FIXME: Can this result in invalid address space state?
                     let flush = next.correct(token)?;
                     unsafe { flush.ignore() };
+                    crate::memory::pf_branch(4);
                     return Ok(None);
                 };
 
@@ -2985,6 +2993,7 @@ impl<'a> PageFaultCtx<'a> {
         let grant_flags = grant_info.flags();
         self.access.check_grant(grant_flags)?;
         let Provider::FmapBorrowed { .. } = grant_info.provider else {
+            crate::memory::pf_branch(5);
             return Ok(None);
         };
 
