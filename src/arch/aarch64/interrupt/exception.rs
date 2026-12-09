@@ -192,14 +192,17 @@ exception_stack!(synchronous_exception_at_el0, |stack| {
         match code {
             0b010101 => {
                 let scratch = &stack.scratch;
-                #[cfg(feature = "ctx_diag")]
                 let sysnum = scratch.x8;
+                let sysnum_yield = sysnum == ::syscall::number::SYS_YIELD;
                 let mut token = CleanLockToken::new();
                 let ret = syscall::syscall(
                     scratch.x8, scratch.x0, scratch.x1, scratch.x2, scratch.x3, scratch.x4,
                     scratch.x5, &mut token,
                 );
                 stack.scratch.x0 = ret;
+                if sysnum_yield {
+                    crate::context::signal::signal_handler(&mut token);
+                }
                 #[cfg(feature = "ctx_diag")]
                 if sysnum == ::syscall::number::SYS_YIELD {
                     let c = crate::cpu_id().get() as usize;

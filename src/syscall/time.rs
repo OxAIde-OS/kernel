@@ -81,6 +81,10 @@ pub fn nanosleep(
 pub fn sched_yield(token: &mut CleanLockToken) -> Result<()> {
     context::switch(token);
     // TODO: Do this check in userspace
+    // aarch64: the signal state saves the frame's x0 as the interrupted register; here the return value
+    // is not yet in x0 (it holds the first argument), so the trampoline would restore the argument
+    // as the syscall result. The aarch64 syscall handler calls this after storing the result.
+    #[cfg(not(target_arch = "aarch64"))]
     context::signal::signal_handler(token);
     Ok(())
 }
