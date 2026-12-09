@@ -118,6 +118,7 @@ preempt_wake = []
 tlb_ipi = []
 # Hang diagnostics (old-tracker#18): TLB stall dump (tlb_ipi path), 3 s lock-spin watchdog, per-CPU breadcrumbs, tick heartbeat + GIC dump
 hang_diag = []
+ctx_diag = []
 # Kernel heap allocation counters and latency (calls, ticks, max), exposed in /scheme/sys/stat (old-tracker#27).
 heap_stats = []
 # With heap_stats: remember the allocation call site of blocks in (704, 736] and (800, 832] bytes and report live blocks

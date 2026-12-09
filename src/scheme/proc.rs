@@ -1682,8 +1682,18 @@ impl ContextHandle {
                         let file = match op {
                             FileTableVerb::Move => context.remove_file(old, &mut token),
                             _ => context.get_file(old, &mut token),
+                        };
+                        #[cfg(feature = "ctx_diag")]
+                        if file.is_none() {
+                            crate::arch::device::serial::raw_print(format_args!(
+                                "FTDIAG EBADF op={:?} old={:#x} new={:#x} target={}\n",
+                                op as u8,
+                                old.get(),
+                                new.get(),
+                                context.name.as_str()
+                            ));
                         }
-                        .ok_or(Error::new(EBADF))?;
+                        let file = file.ok_or(Error::new(EBADF))?;
                         context
                             .insert_file(new, file, &mut token)
                             .ok_or(Error::new(EMFILE))?;

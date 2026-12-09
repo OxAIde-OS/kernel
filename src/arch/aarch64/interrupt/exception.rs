@@ -192,12 +192,22 @@ exception_stack!(synchronous_exception_at_el0, |stack| {
         match code {
             0b010101 => {
                 let scratch = &stack.scratch;
+                #[cfg(feature = "ctx_diag")]
+                let sysnum = scratch.x8;
                 let mut token = CleanLockToken::new();
                 let ret = syscall::syscall(
                     scratch.x8, scratch.x0, scratch.x1, scratch.x2, scratch.x3, scratch.x4,
                     scratch.x5, &mut token,
                 );
                 stack.scratch.x0 = ret;
+                #[cfg(feature = "ctx_diag")]
+                if sysnum == ::syscall::number::SYS_YIELD {
+                    let c = crate::cpu_id().get() as usize;
+                    if c < 8 {
+                        crate::syscall::LAST_FRAME[c].store(stack as *const _ as usize, core::sync::atomic::Ordering::Relaxed);
+                        crate::syscall::LAST_FRAME_V[c].store({ stack.scratch.x0 }, core::sync::atomic::Ordering::Relaxed);
+                    }
+                }
             }
 
             ty => {
@@ -208,6 +218,31 @@ exception_stack!(synchronous_exception_at_el0, |stack| {
                     );
                     let far_el1 = far_el1();
                     println!("FAR_EL1: {:#0x}", far_el1);
+                    #[cfg(feature = "ctx_diag")]
+                    for c in 0..4 {
+                        crate::arch::device::serial::raw_print(format_args!(
+                            "SYDIAG cpu{} last yield ret={:#x} b={:#x}\n",
+                            c,
+                            crate::syscall::LAST_YIELD[c].load(core::sync::atomic::Ordering::Relaxed),
+                            crate::syscall::LAST_YIELD_B[c].load(core::sync::atomic::Ordering::Relaxed)
+                        ));
+                        crate::arch::device::serial::raw_print(format_args!(
+                            "SYDIAG cpu{} last yield frame={:#x} x0w={:#x}\n",
+                            c,
+                            crate::syscall::LAST_FRAME[c].load(core::sync::atomic::Ordering::Relaxed),
+                            crate::syscall::LAST_FRAME_V[c].load(core::sync::atomic::Ordering::Relaxed)
+                        ));
+                    }
+                    #[cfg(feature = "ctx_diag")]
+                    {
+                        crate::syscall::ctxring::dump(60);
+                        crate::arch::device::serial::raw_print(format_args!(
+                            "SYDIAG now cpu={} frame={:#x} x0={:#x}\n",
+                            crate::cpu_id().get(),
+                            stack as *const _ as usize,
+                            { stack.scratch.x0 }
+                        ));
+                    }
                     dump_el0_instruction(stack.iret.elr_el1);
                     //crate::debugger::debugger(None);
                     stack.trace();

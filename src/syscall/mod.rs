@@ -280,7 +280,22 @@ pub fn syscall(
 
     debug_start([a, b, c, d, e, f, g], token);
 
+    #[cfg(feature = "ctx_diag")]
+    ctxring::rec(1, a as u64, alloc::sync::Arc::as_ptr(&*crate::context::current()) as u64 >> 4);
     let result = inner(a, b, c, d, e, f, g, token);
+    #[cfg(feature = "ctx_diag")]
+    {
+        ctxring::rec(2, a as u64, alloc::sync::Arc::as_ptr(&*crate::context::current()) as u64 >> 4);
+        crate::context::switch::ctx_double_run_check("syscall-exit");
+    }
+    #[cfg(feature = "ctx_diag")]
+    if a == SYS_YIELD && b == !0 && result.is_err() {
+        crate::arch::device::serial::raw_print(format_args!(
+            "SYDIAG yield err {:?} cpu={}\n",
+            result,
+            crate::cpu_id()
+        ));
+    }
 
     debug_end([a, b, c, d, e, f, g], result, token);
 
@@ -296,5 +311,60 @@ pub fn syscall(
     crate::context::switch::preempt_if_woken(token);
 
     // errormux turns Result<usize> into -errno
-    Error::mux(result)
+    let muxed = Error::mux(result);
+    #[cfg(feature = "ctx_diag")]
+    if a == SYS_YIELD {
+        let c = crate::cpu_id().get() as usize;
+        if c < 8 {
+            LAST_YIELD[c].store(muxed, core::sync::atomic::Ordering::Relaxed);
+            LAST_YIELD_B[c].store(b, core::sync::atomic::Ordering::Relaxed);
+        }
+    }
+    muxed
+}
+
+#[cfg(feature = "ctx_diag")]
+pub static LAST_YIELD: [core::sync::atomic::AtomicUsize; 8] =
+    [const { core::sync::atomic::AtomicUsize::new(0xdead) }; 8];
+#[cfg(feature = "ctx_diag")]
+pub static LAST_YIELD_B: [core::sync::atomic::AtomicUsize; 8] =
+    [const { core::sync::atomic::AtomicUsize::new(0) }; 8];
+
+#[cfg(feature = "ctx_diag")]
+pub static LAST_FRAME: [core::sync::atomic::AtomicUsize; 8] =
+    [const { core::sync::atomic::AtomicUsize::new(0) }; 8];
+#[cfg(feature = "ctx_diag")]
+pub static LAST_FRAME_V: [core::sync::atomic::AtomicUsize; 8] =
+    [const { core::sync::atomic::AtomicUsize::new(0) }; 8];
+
+#[cfg(feature = "ctx_diag")]
+pub mod ctxring {
+    use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+    const N: usize = 512;
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    static T: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
+    static M: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
+    #[inline]
+    pub fn rec(kind: u8, a: u64, b: u64) {
+        let ticks: u64;
+        unsafe { core::arch::asm!("mrs {}, cntpct_el0", out(reg) ticks, options(nomem, nostack)) };
+        let cpu = crate::cpu_id().get() as u64;
+        let i = NEXT.fetch_add(1, Ordering::SeqCst) % N;
+        M[i].store(((kind as u64) << 56) | (cpu << 48) | ((a & 0xFFFFFF) << 24) | (b & 0xFFFFFF), Ordering::Relaxed);
+        T[i].store(ticks | 1, Ordering::Release);
+    }
+    pub fn dump(last: usize) {
+        let next = NEXT.load(Ordering::SeqCst);
+        let n = last.min(next).min(N);
+        let mut k = next - n;
+        while k < next {
+            let i = k % N;
+            let m = M[i].load(Ordering::Relaxed);
+            crate::arch::device::serial::raw_print(format_args!(
+                "RING {} t={} k={} cpu={} a={:#x} b={:#x}\n",
+                k, T[i].load(Ordering::Acquire) >> 1, m >> 56, (m >> 48) & 0xFF, (m >> 24) & 0xFFFFFF, m & 0xFFFFFF
+            ));
+            k += 1;
+        }
+    }
 }

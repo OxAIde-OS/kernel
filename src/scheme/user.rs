@@ -514,7 +514,10 @@ impl UserInner {
                         // Will bail below this code
                         Arc::clone(&cur_space_lock)
                     } else {
-                        Arc::clone(ctx.read(token.token()).addr_space()?)
+                        let g = ctx.read(token.token());
+                        #[cfg(feature = "ctx_diag")]
+                        ctx_diag_check(&ctx, &g);
+                        Arc::clone(g.addr_space()?)
                     }
                 }
                 None => return Err(Error::new(ESRCH)),
@@ -2096,4 +2099,33 @@ fn current_uid_gid(token: &mut CleanLockToken) -> [u32; 2] {
     let ctx = context::current();
     let p = &ctx.read(token.token());
     [p.euid, p.egid]
+}
+
+/// Debug check (feature ctx_diag): the daemon Context's addr_space must be null or a sane kernel
+/// heap pointer. On a bad value dump the Context's raw words (lock-free) and stop.
+#[cfg(feature = "ctx_diag")]
+fn ctx_diag_check(ctx: &Arc<ContextLock>, g: &crate::context::Context) {
+    let base = g as *const crate::context::Context as usize;
+    let raw = unsafe { core::ptr::read(&g.addr_space as *const _ as *const usize) };
+    let heap = crate::kernel_heap_offset();
+    let ok = raw == 0 || (raw & 7 == 0 && raw >= heap && raw < heap + (1usize << 30));
+    if ok {
+        return;
+    }
+    use crate::arch::device::serial::raw_print;
+    raw_print(format_args!(
+        "CTXDIAG bad addr_space={:#x} ctx={:#x} g={:#x} strong={} weak={} size={:#x}\n",
+        raw, Arc::as_ptr(ctx) as usize, base, Arc::strong_count(ctx), Arc::weak_count(ctx),
+        core::mem::size_of::<crate::context::Context>()
+    ));
+    let off = &g.addr_space as *const _ as usize - base;
+    raw_print(format_args!("CTXDIAG addr_space offset {:#x} cpu={} pid-ish name={}\n", off, crate::cpu_id(), g.name.as_str()));
+    let words = core::mem::size_of::<crate::context::Context>() / 8;
+    let mut i = 0;
+    while i < words {
+        let w = unsafe { core::ptr::read((base + i * 8) as *const usize) };
+        raw_print(format_args!("{:#x}:{:016x}\n", i * 8, w));
+        i += 1;
+    }
+    panic!("CTXDIAG corrupt Context");
 }

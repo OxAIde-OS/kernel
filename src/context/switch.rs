@@ -1398,6 +1398,12 @@ unsafe fn switch_to(
 
     #[cfg(feature = "sched_trace")]
     crate::sched_trace::record(3, prev_context_guard.debug_id as u64, next_context_guard.debug_id as u64);
+    #[cfg(feature = "ctx_diag")]
+    crate::syscall::ctxring::rec(
+        3,
+        Arc::as_ptr(ArcRwLockWriteGuard::rwlock(&prev_context_guard)) as u64 >> 4,
+        Arc::as_ptr(ArcRwLockWriteGuard::rwlock(&next_context_guard)) as u64 >> 4,
+    );
     // Update context states and prepare for the switch.
     let prev_context = &mut *prev_context_guard;
     let next_context = &mut *next_context_guard;
@@ -1618,6 +1624,13 @@ impl ContextSwitchPercpu {
     /// # Safety
     /// This function is unsafe as it modifies the context state directly.
     pub unsafe fn set_current_context(&self, new: Arc<ContextLock>) {
+        #[cfg(feature = "ctx_diag")]
+        {
+            let c = crate::cpu_id().get() as usize;
+            if c < 8 {
+                CUR_CTX[c].store(Arc::as_ptr(&new) as usize, Ordering::SeqCst);
+            }
+        }
         *self.current_ctxt.borrow_mut() = Some(new);
     }
 
@@ -1882,5 +1895,27 @@ mod tests {
             NextContextResult::Other(g, _) if Arc::ptr_eq(&tasks[3], ArcContextLockWriteGuard::rwlock(&g))
         ));
         check_and_reset_steal(cpu1);
+    }
+}
+
+#[cfg(feature = "ctx_diag")]
+pub static CUR_CTX: [core::sync::atomic::AtomicUsize; 8] =
+    [const { core::sync::atomic::AtomicUsize::new(0) }; 8];
+
+/// ctx_diag: panic if another CPU claims the context this CPU is running (a context on two CPUs).
+#[cfg(feature = "ctx_diag")]
+pub fn ctx_double_run_check(where_: &str) {
+    let me = crate::cpu_id().get() as usize;
+    let cur = Arc::as_ptr(&*context::current()) as usize;
+    let mut c = 0;
+    while c < 8 {
+        if c != me && CUR_CTX[c].load(Ordering::SeqCst) == cur {
+            crate::arch::device::serial::raw_print(format_args!(
+                "DOUBLERUN at {} ctx={:#x} me=cpu{} other=cpu{}\n",
+                where_, cur, me, c
+            ));
+            panic!("DOUBLERUN");
+        }
+        c += 1;
     }
 }
