@@ -122,6 +122,19 @@ pub fn tick(token: &mut CleanLockToken) {
         }
     }
 
+    if want_tcw {
+        for c in &tcowd {
+            let blocked_futex = c.try_read(token.token()).is_some_and(|g| g.status_reason == "futex" && g.status.is_soft_blocked());
+            if blocked_futex {
+                println!(
+                    "LOSTWAKE tcw-futex: ctx {:x} is blocked in futex; registered in the futex table: {:?}",
+                    Arc::as_ptr(c) as usize & 0xffffff,
+                    crate::syscall::futex::is_registered(c, token)
+                );
+            }
+        }
+    }
+
     // tcowd's main thread must run at least once a second: if none of its contexts used CPU for 5 s, dump
     // everything the scheduler knows about them (old-tracker#36).
     if tcowd_sum == 1 && now > TCOWD_LAST_DUMP.load(Ordering::Relaxed) as u128 + 20_000_000_000 {

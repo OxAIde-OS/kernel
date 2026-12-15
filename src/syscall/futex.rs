@@ -47,6 +47,14 @@ pub struct FutexEntry {
 
 /// Lost-wake-up detector: waiters older than 2 s whose futex word no longer holds the value they
 /// wait on. A real FUTEX_WAKE would have removed them. Returns (context, phys, expected, found).
+/// Is this context registered as a waiter in the futex table? (None: table busy)
+pub fn is_registered(ctx: &Arc<ContextLock>, token: &mut CleanLockToken) -> Option<bool> {
+    let futexes = FUTEXES.try_lock(token.token())?;
+    Some(futexes.values().any(|v| {
+        v.iter().any(|e| e.context_lock.upgrade().is_some_and(|c| Arc::ptr_eq(&c, ctx)))
+    }))
+}
+
 pub fn sweep_changed_words(
     now: u128,
     token: &mut CleanLockToken,
