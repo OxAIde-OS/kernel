@@ -2583,6 +2583,11 @@ fn cow(
     };
     publish_barrier(false);
 
+    // The old frame stops backing (at least) one virtual address of the caller's address space:
+    // futex waiters keyed by its physical address would never be woken by a FUTEX_WAKE on the
+    // vaddr. Covers every cow() caller (write fault, fork's CowToShared/SharedToCow, borrow).
+    crate::syscall::futex::note_remap(old_frame.base());
+
     Ok(CowResult {
         new_frame,
         old_frame: Some(old_frame),
@@ -2737,8 +2742,6 @@ impl<'a> PageFaultCtx<'a> {
                         } else {
                             let result = cow(frame, info, RefKind::Cow)?;
                             if let Some(old_frame) = result.old_frame {
-                                // Futex waiters are keyed by physical address: wake the ones of the old frame.
-                                crate::syscall::futex::note_remap(old_frame.base());
                                 flusher.queue(old_frame, None, TlbShootdownActions::FREE);
                             }
                             result.new_frame
