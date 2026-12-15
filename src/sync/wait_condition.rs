@@ -141,11 +141,8 @@ impl WaitCondition {
                 let signalled = context.sigcontrol().is_some_and(|(control, pctl, _)| {
                     control.currently_pending_unblocked(pctl) != 0
                 });
-                static SPURIOUS: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
-                // Rate-limited: audiod/cosmic produced thousands of these and flushed everything else out of the log ring.
-                let nth = SPURIOUS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-                if !signalled && (nth < 50 || nth % 500 == 0) {
-                    warn!(
+                if !signalled {
+                    trace!(
                         "spurious wake: {} waiting on {:?} unblocked by {:?}, status {:?}",
                         context.name,
                         reason,
