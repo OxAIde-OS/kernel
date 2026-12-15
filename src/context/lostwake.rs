@@ -12,20 +12,33 @@ use crate::{
     sync::CleanLockToken,
 };
 
-static TICKS: AtomicU64 = AtomicU64::new(0);
+static LAST: AtomicU64 = AtomicU64::new(0);
+static ARMED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 // (context ptr, cpu time at first sight, first seen ns, already dumped)
 static SEEN: Mutex<Vec<(usize, u128, u128, bool)>> = Mutex::new(Vec::new());
 
-const SWEEP_EVERY_TICKS: u64 = 220; // ~0.5 s at the 2.25 ms tick
 
 pub fn tick(token: &mut CleanLockToken) {
-    if crate::cpu_id().get() != 0 {
-        return;
-    }
-    if TICKS.fetch_add(1, Ordering::Relaxed) % SWEEP_EVERY_TICKS != 0 {
-        return;
-    }
+    // Any CPU may run the sweep (a dead BSP tick must not disable it); one at a time, every 0.5 s.
     let now = crate::time::monotonic(token);
+    let last = LAST.load(Ordering::Relaxed);
+    let now64 = now as u64;
+    if now64 < last.saturating_add(500_000_000)
+        || LAST.compare_exchange(last, now64, Ordering::Relaxed, Ordering::Relaxed).is_err()
+    {
+        return;
+    }
+    if !ARMED.swap(true, Ordering::Relaxed) {
+        println!("LOSTWAKE detector armed (first sweep on cpu {})", crate::cpu_id().get());
+    }
+
+    for (c, phys, expected, found) in crate::syscall::futex::sweep_changed_words(now, token) {
+        println!(
+            "LOSTWAKE futex: phys {:#x} waiter expects {} but the word is {} (waiting >2 s); waking it",
+            phys, expected, found
+        );
+        context::unblock_context(&c, &mut token.downgrade());
+    }
 
     let mut late: Vec<(Arc<ContextLock>, u128)> = Vec::new();
     let mut calls: Vec<(Arc<ContextLock>, u128)> = Vec::new();

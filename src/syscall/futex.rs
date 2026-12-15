@@ -39,6 +39,46 @@ type FutexList = HashMap<PhysicalAddress, Vec<FutexEntry>>;
 pub struct FutexEntry {
     // Context to wake up, and compare address spaces.
     context_lock: Weak<ContextLock>,
+    // For the lost-wake-up detector (old-tracker#36): value the waiter expects, its width, and when it went to sleep.
+    expected: u64,
+    wide: bool,
+    since: u128,
+}
+
+/// Lost-wake-up detector: waiters older than 2 s whose futex word no longer holds the value they
+/// wait on. A real FUTEX_WAKE would have removed them. Returns (context, phys, expected, found).
+pub fn sweep_changed_words(
+    now: u128,
+    token: &mut CleanLockToken,
+) -> Vec<(Arc<ContextLock>, usize, u64, u64)> {
+    let mut out = Vec::new();
+    let Some(futexes) = FUTEXES.try_lock(token.token()) else {
+        return out;
+    };
+    for (phys, entries) in futexes.iter() {
+        let accessible = crate::memory::RmmA::phys_to_virt(*phys).data();
+        for e in entries {
+            if now < e.since + 2_000_000_000 {
+                continue;
+            }
+            let found = if e.wide {
+                #[cfg(target_has_atomic = "64")]
+                unsafe {
+                    (*(accessible as *const core::sync::atomic::AtomicU64)).load(Ordering::SeqCst)
+                }
+                #[cfg(not(target_has_atomic = "64"))]
+                {
+                    continue;
+                }
+            } else {
+                u64::from(unsafe { (*(accessible as *const AtomicU32)).load(Ordering::SeqCst) })
+            };
+            if found != e.expected && let Some(c) = e.context_lock.upgrade() {
+                out.push((c, phys.data(), e.expected, found));
+            }
+        }
+    }
+    out
 }
 
 // TODO: Process-private futexes? In that case, put the futex table in each AddrSpace, or just
@@ -220,6 +260,9 @@ pub fn futex(
                     .or_insert_with(Vec::new)
                     .push(FutexEntry {
                         context_lock: Arc::downgrade(&context_lock),
+                        expected: if op == FUTEX_WAIT { u64::from(val as u32) } else { val as u64 },
+                        wide: op != FUTEX_WAIT,
+                        since: crate::time::monotonic(token),
                     });
 
                 // Now rearcquire again to read
