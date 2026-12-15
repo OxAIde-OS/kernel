@@ -22,6 +22,9 @@ impl<T> WaitQueue<T> {
             condition: WaitCondition::new(),
         }
     }
+    pub fn debug_len(&self, token: &mut CleanLockToken) -> Option<usize> {
+        self.inner.try_lock(token.token()).map(|g| g.len())
+    }
     pub fn is_currently_empty(&self, token: &mut CleanLockToken) -> bool {
         self.inner.lock(token.token()).is_empty()
     }

@@ -164,6 +164,7 @@ pub fn tick(token: &mut CleanLockToken) {
         }
     }
     if dump {
+        crate::scheme::user::debug_dump(token);
         println!("LOSTWAKE call: a user context has not run once for 8 s after creation; context table:");
         if let Some(mut guard) = context::CONTEXTS.try_read(token.token()) {
             let (list, mut lt) = guard.token_split();
@@ -190,6 +191,7 @@ pub fn tick(token: &mut CleanLockToken) {
 }
 
 fn dump_tcowd(now: u128, tcowd: &[Arc<ContextLock>], token: &mut CleanLockToken) {
+    crate::scheme::user::debug_dump(token);
     println!("LOSTWAKE tcowd: a tcowd sleeper has not run for 5 s (now {now})");
     for c in tcowd {
         if let Some(g) = c.try_read(token.token()) {

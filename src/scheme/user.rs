@@ -176,6 +176,60 @@ impl ParsedCqe {
 // was possible. The same should also be done for direct-switch-back.
 const DEF_ALLOW_DIRECT_SWITCH: bool = true;
 
+static DEBUG_INNERS: spin::Mutex<Vec<Weak<UserInner>>> = spin::Mutex::new(Vec::new());
+
+pub fn register_debug(inner: &Arc<UserInner>) {
+    let mut v = DEBUG_INNERS.lock();
+    v.retain(|w| w.strong_count() > 0);
+    v.push(Arc::downgrade(inner));
+}
+
+/// Lost-wake-up diagnostics (old-tracker#36): per user scheme, the handler, how many requests wait in
+/// its queue unread, and how many callers wait for a response. A caller waiting while the handler idles
+/// shows whether the request is still queued (reader not woken) or was taken and never answered.
+pub fn debug_dump(token: &mut CleanLockToken) {
+    let list: Vec<Arc<UserInner>> = DEBUG_INNERS.lock().iter().filter_map(|w| w.upgrade()).collect();
+    for u in list {
+        let todo = u.todo.debug_len(token);
+        let Some(states) = u.states.try_lock(token.token()) else {
+            println!("  scheme {} states locked, todo {:?}", u.scheme_id.get(), todo);
+            continue;
+        };
+        let (mut waiting, mut responded, mut canceling) = (0, 0, 0);
+        for (_, s) in states.iter() {
+            match s {
+                State::Waiting { canceling: c, .. } => {
+                    waiting += 1;
+                    if *c {
+                        canceling += 1;
+                    }
+                }
+                State::Responded(_) => responded += 1,
+                _ => {}
+            }
+        }
+        drop(states);
+        if waiting == 0 && responded == 0 && todo.unwrap_or(0) == 0 {
+            continue;
+        }
+        let handler = u.context.upgrade().and_then(|c| {
+            c.try_read(token.token()).map(|g| {
+                (g.pid, alloc::format!("{}", g.name.as_str().chars().take(30).collect::<alloc::string::String>()), g.status_reason, g.running)
+            })
+        });
+        println!(
+            "  scheme {} handler {:?} todo {:?} waiting {} (canceling {}) responded-unclaimed {} dead {}",
+            u.scheme_id.get(),
+            handler,
+            todo,
+            waiting,
+            canceling,
+            responded,
+            u.dead.load(core::sync::atomic::Ordering::Relaxed)
+        );
+    }
+}
+
 impl UserInner {
     pub fn new(root_id: SchemeId, scheme_id: SchemeId, context: Weak<ContextLock>) -> UserInner {
         UserInner {
