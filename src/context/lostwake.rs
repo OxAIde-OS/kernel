@@ -15,7 +15,9 @@ use crate::{
 static LAST: AtomicU64 = AtomicU64::new(0);
 static ARMED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 // (context ptr, cpu time at first sight, first seen ns, already dumped)
-static TCOWD: Mutex<(u128, u128, bool)> = Mutex::new((0, 0, false));
+static TSEEN: Mutex<Vec<(usize, u128, u128)>> = Mutex::new(Vec::new());
+static TCOWD_LAST_DUMP: AtomicU64 = AtomicU64::new(0);
+static HEARTBEAT: AtomicU64 = AtomicU64::new(0);
 static SEEN: Mutex<Vec<(usize, u128, u128, bool)>> = Mutex::new(Vec::new());
 
 
@@ -55,8 +57,28 @@ pub fn tick(token: &mut CleanLockToken) {
                 continue;
             };
             if g.name.as_str().contains("tcowd") {
-                tcowd_sum += g.active_cpu_time + g.sched_cpu_time;
                 tcowd.push(c.0.clone());
+                // Only sleepers with a timeout (the 1 s main loop, the 2 s probes/reporter) must run regularly.
+                if g.wake.is_some() {
+                    let p = Arc::as_ptr(&c.0) as usize;
+                    let t = g.active_cpu_time + g.sched_cpu_time;
+                    let mut seen = TSEEN.lock();
+                    match seen.iter_mut().find(|e| e.0 == p) {
+                        Some(e) if e.1 != t => {
+                            e.1 = t;
+                            e.2 = now;
+                        }
+                        Some(e) => {
+                            if now > e.2 + 5_000_000_000 {
+                                tcowd_sum = 1; // stuck sleeper: triggers the dump below
+                            }
+                        }
+                        None => seen.push((p, t, now)),
+                    }
+                } else {
+                    let p = Arc::as_ptr(&c.0) as usize;
+                    TSEEN.lock().retain(|e| e.0 != p);
+                }
             }
             // A user context that has never run at all (not even its first instruction), seen again 8 s
             // later: "forked context never started" (old-tracker#36).
@@ -79,18 +101,13 @@ pub fn tick(token: &mut CleanLockToken) {
 
     // tcowd's main thread must run at least once a second: if none of its contexts used CPU for 5 s, dump
     // everything the scheduler knows about them (old-tracker#36).
-    if !tcowd.is_empty() {
-        let mut t = TCOWD.lock();
-        if t.0 != tcowd_sum {
-            *t = (tcowd_sum, now, false);
-        } else if !t.2 && now > t.1 + 5_000_000_000 {
-            t.2 = true;
-            drop(t);
-            dump_tcowd(now, &tcowd, token);
-        } else if t.2 && now > t.1 + 35_000_000_000 {
-            t.2 = false; // report again every 30 s while it stays stuck
-            t.1 = now - 5_000_000_000;
-        }
+    if tcowd_sum == 1 && now > TCOWD_LAST_DUMP.load(Ordering::Relaxed) as u128 + 20_000_000_000 {
+        TCOWD_LAST_DUMP.store(now as u64, Ordering::Relaxed);
+        dump_tcowd(now, &tcowd, token);
+    }
+    if now > HEARTBEAT.load(Ordering::Relaxed) as u128 + 30_000_000_000 {
+        HEARTBEAT.store(now as u64, Ordering::Relaxed);
+        println!("LOSTWAKE heartbeat: detector alive on cpu {}, {} tcowd contexts", crate::cpu_id().get(), tcowd.len());
     }
 
     for (c, w) in late {
@@ -173,7 +190,7 @@ pub fn tick(token: &mut CleanLockToken) {
 }
 
 fn dump_tcowd(now: u128, tcowd: &[Arc<ContextLock>], token: &mut CleanLockToken) {
-    println!("LOSTWAKE tcowd: no tcowd context used CPU for 5 s (now {now})");
+    println!("LOSTWAKE tcowd: a tcowd sleeper has not run for 5 s (now {now})");
     for c in tcowd {
         if let Some(g) = c.try_read(token.token()) {
             println!(
