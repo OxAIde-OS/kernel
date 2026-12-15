@@ -2,8 +2,7 @@
 //!
 //! 1. A soft-blocked context whose timeout (`wake`) expired more than 1 s ago was never woken by the
 //!    timer path: log it, then wake it exactly like the timer would (rescue, so the machine stays usable).
-//! 2. A context blocked in "UserInner::call" (waiting for a scheme handler) that has not used any CPU
-//!    for 8 s: log a dump of every context (once per stuck context), to find which side lost the wake.
+//! 2. A user context that has existed 8 s without ever running (zero CPU time): log a dump of every context (once per stuck context), to find which side lost the wake.
 use alloc::{sync::Arc, vec::Vec};
 use core::sync::atomic::{AtomicU64, Ordering};
 use spin::Mutex;
@@ -39,6 +38,14 @@ pub fn tick(token: &mut CleanLockToken) {
             let Some(g) = c.try_read(lt.token()) else {
                 continue;
             };
+            // A user context that has never run at all (not even its first instruction), seen again 8 s
+            // later: "forked context never started" (old-tracker#36).
+            if g.userspace && g.active_cpu_time == 0 && g.sched_cpu_time == 0
+                && !matches!(g.status, Status::Dead { .. })
+            {
+                calls.push((c.0.clone(), 0));
+                continue;
+            }
             if !matches!(g.status, Status::Blocked) {
                 continue;
             }
@@ -46,8 +53,6 @@ pub fn tick(token: &mut CleanLockToken) {
                 && now > w + 1_000_000_000
             {
                 late.push((c.0.clone(), w));
-            } else if g.status_reason == "UserInner::call" {
-                calls.push((c.0.clone(), g.active_cpu_time + g.sched_cpu_time));
             }
         }
     }
@@ -106,7 +111,7 @@ pub fn tick(token: &mut CleanLockToken) {
         }
     }
     if dump {
-        println!("LOSTWAKE call: a context is blocked in a scheme call for 8 s without CPU time; context table:");
+        println!("LOSTWAKE call: a user context has not run once for 8 s after creation; context table:");
         if let Some(mut guard) = context::CONTEXTS.try_read(token.token()) {
             let (list, mut lt) = guard.token_split();
             for c in list.iter() {
