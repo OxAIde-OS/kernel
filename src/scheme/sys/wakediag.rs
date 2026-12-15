@@ -85,11 +85,12 @@ pub fn resource(token: &mut CleanLockToken) -> Result<Vec<u8>> {
                 c.wake,
                 c.cpu_id,
                 c.last_unblock,
+                c.addr_space().ok().cloned(),
             ));
         }
     }
     rows.sort_by_key(|r| r.0);
-    for (pid, id, name, status, reason, wake, cpu, last_unblock) in rows {
+    for (pid, id, name, status, reason, wake, cpu, last_unblock, asp) in rows {
         let hard = !status.is_soft_blocked();
         let _ = write!(out, "CTX {} pid={} {} {}{} cpu={:?}", id, pid, name, if hard { "HARD " } else { "" }, reason, cpu.map(|c| c.get()));
         if let Some(w) = wake {
@@ -132,6 +133,26 @@ pub fn resource(token: &mut CleanLockToken) -> Result<Vec<u8>> {
                 s.wk_n.load(Relaxed),
                 s.wk_nochange.load(Relaxed),
             );
+            if arg >> 56 == 2 {
+                let va = s.blk_va.load(Relaxed);
+                let now_phys = asp.as_ref().and_then(|a| {
+                    a.acquire_read(token.downgrade())
+                        .table
+                        .utable
+                        .translate(crate::memory::VirtualAddress::new(va as usize))
+                        .map(|(p, _)| p.data() & !0xfff)
+                });
+                let _ = write!(
+                    out,
+                    " | futex va={:#x} phys_now={} {}",
+                    va,
+                    match now_phys {
+                        Some(p) => alloc::format!("{:#x}", p),
+                        None => alloc::string::String::from("unmapped"),
+                    },
+                    if now_phys == Some((arg & 0x00FF_FFFF_FFFF_F000) as usize) { "same" } else { "REMAPPED" }
+                );
+            }
             let _ = write!(out, " | timeout fired {}ms ago n={}", ago(s.tmo_t.load(Relaxed)), s.tmo_n.load(Relaxed));
         }
         let _ = writeln!(out);

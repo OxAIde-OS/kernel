@@ -169,7 +169,10 @@ pub fn futex(
                     }
                     context.block("futex");
                     #[cfg(feature = "wake_diag")]
-                    crate::context::wake_diag::blk_arg(context.debug_id, 2, target_physaddr.data() as u64);
+                    {
+                        crate::context::wake_diag::blk_arg(context.debug_id, 2, target_physaddr.data() as u64);
+                        crate::context::wake_diag::blk_va(context.debug_id, addr as u64);
+                    }
                     // Do not return early until rollback handled
                 }
 

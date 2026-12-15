@@ -19,6 +19,8 @@ pub struct Slot {
     pub blk_t: AtomicU64,
     /// armed timeout deadline (monotonic ns) at the time of the block, 0 = none
     pub blk_wake: AtomicU64,
+    /// futex virtual address (to detect a physical remap while sleeping)
+    pub blk_va: AtomicU64,
     pub wk_t: AtomicU64,
     /// cpu << 56 | changed << 48 | 0 (unused)
     pub wk_info: AtomicU64,
@@ -38,6 +40,7 @@ impl Slot {
             blk_arg: AtomicU64::new(0),
             blk_t: AtomicU64::new(0),
             blk_wake: AtomicU64::new(0),
+            blk_va: AtomicU64::new(0),
             wk_t: AtomicU64::new(0),
             wk_info: AtomicU64::new(0),
             wk_loc: AtomicU64::new(0),
@@ -52,6 +55,7 @@ impl Slot {
         self.blk_arg.store(0, Relaxed);
         self.blk_t.store(0, Relaxed);
         self.blk_wake.store(0, Relaxed);
+        self.blk_va.store(0, Relaxed);
         self.wk_t.store(0, Relaxed);
         self.wk_info.store(0, Relaxed);
         self.wk_loc.store(0, Relaxed);
@@ -107,6 +111,12 @@ pub fn blocked(id: u32, reason: &'static str, wake: Option<u128>) {
 #[inline]
 pub fn blk_arg(id: u32, kind: u64, val: u64) {
     claim(id).blk_arg.store(kind << 56 | (val & 0x00FF_FFFF_FFFF_FFFF), Relaxed);
+}
+
+/// The futex virtual address the context sleeps on.
+#[inline]
+pub fn blk_va(id: u32, va: u64) {
+    claim(id).blk_va.store(va, Relaxed);
 }
 
 /// unblock_context ran on the context: `changed` = the status really went Blocked -> Runnable.
