@@ -53,6 +53,7 @@ pub mod context;
 
 /// Context switch function
 pub mod switch;
+pub mod lostwake;
 
 /// File struct - defines a scheme and a file number
 pub mod file;
@@ -75,7 +76,7 @@ pub use self::arch::empty_cr3;
 
 // Set of weak references to all contexts available for scheduling. The only strong references are
 // the context file descriptors.
-static CONTEXTS: RwLock<L2, BTreeSet<ContextRef>> = RwLock::new(BTreeSet::new());
+pub(crate) static CONTEXTS: RwLock<L2, BTreeSet<ContextRef>> = RwLock::new(BTreeSet::new());
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ContextQueueKey {

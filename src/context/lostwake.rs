@@ -1,0 +1,130 @@
+//! Lost-wake-up detector (old-tracker#36), run from the BSP timer tick about every 0.5 s.
+//!
+//! 1. A soft-blocked context whose timeout (`wake`) expired more than 1 s ago was never woken by the
+//!    timer path: log it, then wake it exactly like the timer would (rescue, so the machine stays usable).
+//! 2. A context blocked in "UserInner::call" (waiting for a scheme handler) that has not used any CPU
+//!    for 8 s: log a dump of every context (once per stuck context), to find which side lost the wake.
+use alloc::{sync::Arc, vec::Vec};
+use core::sync::atomic::{AtomicU64, Ordering};
+use spin::Mutex;
+
+use crate::{
+    context::{self, ContextLock, Status},
+    sync::CleanLockToken,
+};
+
+static TICKS: AtomicU64 = AtomicU64::new(0);
+// (context ptr, cpu time at first sight, first seen ns, already dumped)
+static SEEN: Mutex<Vec<(usize, u128, u128, bool)>> = Mutex::new(Vec::new());
+
+const SWEEP_EVERY_TICKS: u64 = 220; // ~0.5 s at the 2.25 ms tick
+
+pub fn tick(token: &mut CleanLockToken) {
+    if crate::cpu_id().get() != 0 {
+        return;
+    }
+    if TICKS.fetch_add(1, Ordering::Relaxed) % SWEEP_EVERY_TICKS != 0 {
+        return;
+    }
+    let now = crate::time::monotonic(token);
+
+    let mut late: Vec<(Arc<ContextLock>, u128)> = Vec::new();
+    let mut calls: Vec<(Arc<ContextLock>, u128)> = Vec::new();
+    {
+        let Some(list) = context::CONTEXTS.try_read(token.token()) else {
+            return;
+        };
+        for c in list.iter() {
+            let Some(g) = c.try_read(token.token()) else {
+                continue;
+            };
+            if !matches!(g.status, Status::Blocked) {
+                continue;
+            }
+            if let Some(w) = g.wake
+                && now > w + 1_000_000_000
+            {
+                late.push((c.0.clone(), w));
+            } else if g.status_reason == "UserInner::call" {
+                calls.push((c.0.clone(), g.active_cpu_time + g.sched_cpu_time));
+            }
+        }
+    }
+
+    for (c, w) in late {
+        let Some(mut g) = c.try_write(token.token()) else {
+            continue;
+        };
+        if g.status.is_soft_blocked() && g.wake == Some(w) {
+            println!(
+                "LOSTWAKE timer: pid {} '{}' reason '{}' wake {} now {} (late {} ms) cpu {:?} running {} sched {} q {} last_unblock {:?}",
+                g.pid,
+                g.name.as_str(),
+                g.status_reason,
+                w,
+                now,
+                (now - w) / 1_000_000,
+                g.cpu_id,
+                g.running,
+                g.currently_scheduled,
+                g.queue_key.is_some(),
+                g.last_unblock
+            );
+            g.wake = None;
+            g.unblock_no_ipi();
+            let cpu = g.cpu_id;
+            drop(g);
+            context::wakeup_context(&c, cpu, &mut token.downgrade());
+        }
+    }
+
+    let mut dump = false;
+    {
+        let mut seen = SEEN.lock();
+        seen.retain(|(p, ..)| calls.iter().any(|(c, _)| Arc::as_ptr(c) as usize == *p));
+        for (c, cpu_time) in &calls {
+            let p = Arc::as_ptr(c) as usize;
+            match seen.iter_mut().find(|e| e.0 == p) {
+                Some(e) if e.1 != *cpu_time => {
+                    e.1 = *cpu_time;
+                    e.2 = now;
+                    e.3 = false;
+                }
+                Some(e) => {
+                    if !e.3 && now > e.2 + 8_000_000_000 {
+                        e.3 = true;
+                        dump = true;
+                    }
+                }
+                None => {
+                    if seen.len() < 64 {
+                        seen.push((p, *cpu_time, now, false));
+                    }
+                }
+            }
+        }
+    }
+    if dump {
+        println!("LOSTWAKE call: a context is blocked in a scheme call for 8 s without CPU time; context table:");
+        if let Some(list) = context::CONTEXTS.try_read(token.token()) {
+            for c in list.iter() {
+                if let Some(g) = c.try_read(token.token()) {
+                    println!(
+                        "  pid {} '{}' {:?} reason '{}' wake {:?} cpu {:?} run {} sched {} q {} user {} unblocked_at {:?}",
+                        g.pid,
+                        g.name.as_str(),
+                        g.status,
+                        g.status_reason,
+                        g.wake,
+                        g.cpu_id,
+                        g.running,
+                        g.currently_scheduled,
+                        g.queue_key.is_some(),
+                        g.userspace,
+                        g.last_unblock
+                    );
+                }
+            }
+        }
+    }
+}
