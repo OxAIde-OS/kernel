@@ -253,6 +253,7 @@ pub fn futex(
                 }
 
                 // Target target_physaddr
+                let since_ns = crate::time::monotonic(token);
                 let futexes = FUTEXES.lock(token.token());
                 let (mut futexes, mut lock_token) = futexes.into_split();
                 futexes
@@ -262,7 +263,7 @@ pub fn futex(
                         context_lock: Arc::downgrade(&context_lock),
                         expected: if op == FUTEX_WAIT { u64::from(val as u32) } else { val as u64 },
                         wide: op != FUTEX_WAIT,
-                        since: crate::time::monotonic(token),
+                        since: since_ns,
                     });
 
                 // Now rearcquire again to read
