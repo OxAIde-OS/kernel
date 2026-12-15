@@ -91,8 +91,18 @@ fn wake_remapped(token: &mut CleanLockToken) {
             wake_entries(entries);
         }
     } else {
-        for phys in list {
-            if let Some(entries) = futexes_map.remove(&phys) {
+        // The FUTEXES keys are the physical addresses of the futex WORDS (frame base + offset in the page), the
+        // recorded addresses are frame bases: match every key inside a recorded frame, not the exact address.
+        let mut pages: Vec<usize> = list.iter().map(|p| p.data() & !0xfff).collect();
+        pages.sort_unstable();
+        pages.dedup();
+        let keys: Vec<PhysicalAddress> = futexes_map
+            .keys()
+            .copied()
+            .filter(|k| pages.binary_search(&(k.data() & !0xfff)).is_ok())
+            .collect();
+        for key in keys {
+            if let Some(entries) = futexes_map.remove(&key) {
                 wake_entries(entries);
             }
         }
