@@ -31,11 +31,12 @@ pub fn tick(token: &mut CleanLockToken) {
     let mut late: Vec<(Arc<ContextLock>, u128)> = Vec::new();
     let mut calls: Vec<(Arc<ContextLock>, u128)> = Vec::new();
     {
-        let Some(list) = context::CONTEXTS.try_read(token.token()) else {
+        let Some(guard) = context::CONTEXTS.try_read(token.token()) else {
             return;
         };
+        let (list, mut lt) = guard.token_split();
         for c in list.iter() {
-            let Some(g) = c.try_read(token.token()) else {
+            let Some(g) = c.try_read(lt.token()) else {
                 continue;
             };
             if !matches!(g.status, Status::Blocked) {
@@ -106,9 +107,10 @@ pub fn tick(token: &mut CleanLockToken) {
     }
     if dump {
         println!("LOSTWAKE call: a context is blocked in a scheme call for 8 s without CPU time; context table:");
-        if let Some(list) = context::CONTEXTS.try_read(token.token()) {
+        if let Some(guard) = context::CONTEXTS.try_read(token.token()) {
+            let (list, mut lt) = guard.token_split();
             for c in list.iter() {
-                if let Some(g) = c.try_read(token.token()) {
+                if let Some(g) = c.try_read(lt.token()) {
                     println!(
                         "  pid {} '{}' {:?} reason '{}' wake {:?} cpu {:?} run {} sched {} q {} user {} unblocked_at {:?}",
                         g.pid,
