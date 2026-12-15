@@ -142,7 +142,7 @@ impl WaitCondition {
                     control.currently_pending_unblocked(pctl) != 0
                 });
                 if !signalled {
-                    warn!(
+                    trace!(
                         "spurious wake: {} waiting on {:?} unblocked by {:?}, status {:?}",
                         context.name,
                         reason,
