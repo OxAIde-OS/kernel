@@ -98,7 +98,17 @@ static FUTEXES: Mutex<L1, FutexList> =
 static REMAPPED: spin::Mutex<Vec<PhysicalAddress>> = spin::Mutex::new(Vec::new());
 static REMAPPED_OVERFLOW: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
+/// Pages (frame bases) that may have futex waiters. note_remap ignores every other frame: fork-heavy
+/// load replaces thousands of frames a second, and recording them all made every futex() call scan
+/// the table (or wake every waiter on overflow). Inserted when a waiter registers, removed when its
+/// page is recorded as remapped (its waiters are all woken then); rebuilt from the table when it grows.
+static WAITED: spin::Mutex<alloc::collections::BTreeSet<usize>> =
+    spin::Mutex::new(alloc::collections::BTreeSet::new());
+
 pub fn note_remap(old: PhysicalAddress) {
+    if !WAITED.lock().remove(&(old.data() & !0xfff)) {
+        return;
+    }
     let mut v = REMAPPED.lock();
     if v.len() >= 4096 {
         REMAPPED_OVERFLOW.store(true, Ordering::Relaxed);
@@ -265,6 +275,16 @@ pub fn futex(
                         wide: op != FUTEX_WAIT,
                         since: since_ns,
                     });
+                {
+                    let mut w = WAITED.lock();
+                    w.insert(target_physaddr.data() & !0xfff);
+                    if w.len() > 4096 {
+                        w.clear();
+                        for k in futexes.keys() {
+                            w.insert(k.data() & !0xfff);
+                        }
+                    }
+                }
 
                 // Now rearcquire again to read
                 let addr_space_guard = current_addrsp.acquire_read(lock_token.downgrade());
