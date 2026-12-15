@@ -65,11 +65,37 @@ static REMAPPED_OVERFLOW: core::sync::atomic::AtomicBool = core::sync::atomic::A
 static WAITED: spin::Mutex<alloc::collections::BTreeSet<usize>> =
     spin::Mutex::new(alloc::collections::BTreeSet::new());
 
+/// Lock-free pre-filter for note_remap (hot: every CoW break): one bit per hashed waited page. Set when a
+/// waiter registers; stale bits only cost a WAITED lookup.
+static WBITS: [core::sync::atomic::AtomicU64; 1024] =
+    [const { core::sync::atomic::AtomicU64::new(0) }; 1024];
+/// Set when REMAPPED has entries, so futex() calls do not touch the shared lock on the common path.
+static REMAP_DIRTY: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+fn wbit(page: usize) -> (usize, u64) {
+    let h = ((page >> 12) as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 48; // 16 bits
+    ((h >> 6) as usize, 1u64 << (h & 63))
+}
+
 pub fn note_remap(old: PhysicalAddress) {
-    if !WAITED.lock().remove(&(old.data() & !0xfff)) {
+    let page = old.data() & !0xfff;
+    let (i, m) = wbit(page);
+    if WBITS[i].load(Ordering::Relaxed) & m == 0 {
         return;
     }
+    {
+        let mut w = WAITED.lock();
+        if !w.remove(&page) {
+            return;
+        }
+        if w.is_empty() {
+            for b in WBITS.iter() {
+                b.store(0, Ordering::Relaxed);
+            }
+        }
+    }
     let mut v = REMAPPED.lock();
+    REMAP_DIRTY.store(true, Ordering::Release);
     if v.len() >= 4096 {
         REMAPPED_OVERFLOW.store(true, Ordering::Relaxed);
     } else {
@@ -78,6 +104,10 @@ pub fn note_remap(old: PhysicalAddress) {
 }
 
 fn wake_remapped(token: &mut CleanLockToken) {
+    if !REMAP_DIRTY.load(Ordering::Acquire) {
+        return;
+    }
+    REMAP_DIRTY.store(false, Ordering::Relaxed);
     let overflow = REMAPPED_OVERFLOW.swap(false, Ordering::Relaxed);
     let list = {
         let mut v = REMAPPED.lock();
@@ -233,11 +263,20 @@ pub fn futex(
                     });
                 {
                     let mut w = WAITED.lock();
-                    w.insert(target_physaddr.data() & !0xfff);
+                    let page = target_physaddr.data() & !0xfff;
+                    w.insert(page);
+                    let (bi, bm) = wbit(page);
+                    WBITS[bi].fetch_or(bm, Ordering::Relaxed);
                     if w.len() > 4096 {
                         w.clear();
+                        for b in WBITS.iter() {
+                            b.store(0, Ordering::Relaxed);
+                        }
                         for k in futexes.keys() {
-                            w.insert(k.data() & !0xfff);
+                            let pg = k.data() & !0xfff;
+                            w.insert(pg);
+                            let (bi, bm) = wbit(pg);
+                            WBITS[bi].fetch_or(bm, Ordering::Relaxed);
                         }
                     }
                 }
