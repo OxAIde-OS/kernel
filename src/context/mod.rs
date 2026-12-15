@@ -55,6 +55,8 @@ pub mod context;
 pub mod switch;
 #[cfg(feature = "wake_stats")]
 pub mod wake_stats;
+#[cfg(feature = "wake_diag")]
+pub mod wake_diag;
 
 /// File struct - defines a scheme and a file number
 pub mod file;
@@ -112,6 +114,10 @@ impl RunContextData {
             min_vtime: 0,
         }
     }
+    #[cfg(feature = "wake_diag")]
+    pub fn diag_timers(&self) -> alloc::vec::Vec<(u128, WeakContextRef)> {
+        self.timers.iter().cloned().collect()
+    }
     pub fn is_stealable(&self) -> bool {
         !self.queue.is_empty()
     }
@@ -150,6 +156,8 @@ pub fn unblock_context(context_lock: &Arc<ContextLock>, token: &mut LockToken<'_
     let cpu_id = {
         let mut guard = context_lock.write(token.token());
         if !guard.unblock_no_ipi() {
+            #[cfg(feature = "wake_diag")]
+            wake_diag::woke(guard.debug_id, false, core::panic::Location::caller());
             let guard_runnable = guard.status.is_runnable();
             let guard_cpu_id = guard.cpu_id;
             if guard_runnable {
@@ -159,6 +167,8 @@ pub fn unblock_context(context_lock: &Arc<ContextLock>, token: &mut LockToken<'_
             }
             return false;
         }
+        #[cfg(feature = "wake_diag")]
+        wake_diag::woke(guard.debug_id, true, core::panic::Location::caller());
         #[cfg(feature = "wake_stats")]
         wake_stats::wake(
             guard.debug_id,

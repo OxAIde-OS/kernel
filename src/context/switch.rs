@@ -92,6 +92,8 @@ fn update_runnable(
     {
         context.wake = None;
         context.unblock_no_ipi();
+        #[cfg(feature = "wake_diag")]
+        crate::context::wake_diag::timeout_fired(context.debug_id);
     }
 
     // If the context is runnable, indicate it can be switched to.
@@ -318,6 +320,8 @@ fn schedule(
         // Alarm (previously in update_runnable)
         let mut wakeups = percpu.switch_internals.tmp_wakeups.borrow_mut();
 
+        #[cfg(feature = "wake_diag")]
+        crate::context::wake_diag::scan();
         // These timers coukd have expired
         let mut timers = percpu.switch_internals.tmp_timers.borrow_mut();
         timers.clear();
@@ -349,6 +353,8 @@ fn schedule(
         // seen as Redox threads whose 1 ms nanosleep never returned (xhcid
         // workers, which hung USB on the Surface Pro 3 and in QEMU).
         if !timers.is_empty() {
+            #[cfg(feature = "wake_diag")]
+            crate::context::wake_diag::requeued();
             let mut run_queue = percpu.switch_internals.run_queue.lock();
             for timer in timers.drain(..) {
                 run_queue.timers.insert(timer);
@@ -407,6 +413,8 @@ fn schedule(
                 {
                     guard.wake = None;
                     guard.unblock_no_ipi();
+                    #[cfg(feature = "wake_diag")]
+                    crate::context::wake_diag::timeout_fired(guard.debug_id);
                 }
 
                 // Non-runnable contexts should obviously not be pushed to the runqueue.

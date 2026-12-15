@@ -205,6 +205,19 @@ fn init_schemes() -> RwLock<L1, HashMap<SchemeId, Handle>> {
     RwLock::new(handles)
 }
 
+/// wake_diag: every userspace scheme.
+#[cfg(feature = "wake_diag")]
+pub fn diag_user_inners(token: &mut CleanLockToken) -> alloc::vec::Vec<Arc<UserInner>> {
+    handles()
+        .read(token.token())
+        .values()
+        .filter_map(|h| match h {
+            Handle::Scheme(KernelSchemes::User(UserScheme { inner })) => Some(inner.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
 /// Get a handle to a scheme.
 pub fn get_scheme(token: LockToken<'_, L0>, scheme_id: SchemeId) -> Result<KernelSchemes> {
     match handles().read(token).get(&scheme_id) {

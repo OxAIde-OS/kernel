@@ -31,6 +31,8 @@ mod context;
 mod frameaudit;
 #[cfg(feature = "wake_stats")]
 mod wakeup;
+#[cfg(feature = "wake_diag")]
+mod wakediag;
 #[cfg(feature = "irq_trace")]
 mod irqtrace;
 #[cfg(feature = "sched_trace")]
@@ -84,6 +86,8 @@ const FILES: &[(&str, Kind)] = &[
     ("frameaudit", Rd(frameaudit::resource)),
     #[cfg(feature = "wake_stats")]
     ("wakeup", Rd(wakeup::resource)),
+    #[cfg(feature = "wake_diag")]
+    ("wakediag", Rd(wakediag::resource)),
     #[cfg(feature = "irq_trace")]
     ("irqtrace", Rd(irqtrace::resource)),
     #[cfg(feature = "sched_trace")]

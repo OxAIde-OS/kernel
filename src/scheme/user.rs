@@ -47,6 +47,11 @@ pub struct UserInner {
 
     // TODO: custom packed radix tree data structure
     states: Mutex<L1, Slab<State>>,
+
+    /// wake_diag: [requests queued, responses posted, last response tag, last response changed the caller's status,
+    /// last response time]
+    #[cfg(feature = "wake_diag")]
+    diag: [core::sync::atomic::AtomicU64; 5],
 }
 
 enum State {
@@ -180,6 +185,52 @@ impl UserInner {
             context,
             todo: WaitQueue::new(),
             states: Mutex::new(Slab::with_capacity(32)),
+            #[cfg(feature = "wake_diag")]
+            diag: [const { core::sync::atomic::AtomicU64::new(0) }; 5],
+        }
+    }
+
+    /// wake_diag: one line of counters, the todo queue length and every pending/answered request.
+    #[cfg(feature = "wake_diag")]
+    pub fn diag_dump(&self, out: &mut alloc::string::String, token: &mut CleanLockToken) {
+        use core::fmt::Write;
+        use core::sync::atomic::Ordering::Relaxed;
+        let now = crate::context::wake_diag::now_ns();
+        let (hid, hname) = match self.context.upgrade() {
+            Some(c) => match c.try_read(token.token()) {
+                Some(g) => (g.debug_id, alloc::string::String::from(g.name.as_str())),
+                None => (0, alloc::string::String::from("<locked>")),
+            },
+            None => (0, alloc::string::String::from("<gone>")),
+        };
+        let last_t = self.diag[4].load(Relaxed);
+        let _ = writeln!(
+            out,
+            "SCHEME {} handler={}({}) reqs={} resps={} last_resp_tag={} last_resp_changed={} last_resp_ago_ms={} todo_empty={}",
+            self.scheme_id.get(),
+            hid,
+            hname,
+            self.diag[0].load(Relaxed),
+            self.diag[1].load(Relaxed),
+            self.diag[2].load(Relaxed),
+            self.diag[3].load(Relaxed),
+            if last_t == 0 { -1 } else { (now.saturating_sub(last_t) / 1_000_000) as i64 },
+            self.todo.is_currently_empty(token),
+        );
+        let mut states_lock = self.states.lock(token.token());
+        let (states, mut lt) = states_lock.token_split();
+        for (tag, st) in states.iter() {
+            let (kind, ctx) = match st {
+                State::Waiting { context, canceling, .. } => (if *canceling { "WAIT-canceling" } else { "WAIT" }, Some(context)),
+                State::Responded(_) => ("RESPONDED", None),
+                State::Fmap(c) => ("FMAP", Some(c)),
+                State::Placeholder => ("placeholder", None),
+            };
+            let cid = ctx.and_then(|c| c.upgrade()).map(|c| match c.try_read(lt.token()) {
+                Some(g) => (g.debug_id as i64, g.status.is_runnable()),
+                None => (-2, false),
+            });
+            let _ = writeln!(out, "  req tag={} {} caller={:?}", tag, kind, cid);
         }
     }
 
@@ -236,6 +287,12 @@ impl UserInner {
             current_context
                 .write(token.token())
                 .block("UserInner::call");
+            #[cfg(feature = "wake_diag")]
+            {
+                let id = current_context.read(token.token()).debug_id;
+                crate::context::wake_diag::blk_arg(id, 1, (self.scheme_id.get() as u64) << 32 | sqe.tag as u64);
+                self.diag[0].fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            }
             {
                 let mut states = self.states.lock(token.token());
                 states[sqe.tag as usize] = State::Waiting {
@@ -988,7 +1045,16 @@ impl UserInner {
                         match context.upgrade() {
                             Some(context) => {
                                 *o = State::Responded(response);
-                                unblock_context(&context, &mut lock_token.token().downgrade());
+                                #[allow(unused_variables)]
+                                let diag_changed = unblock_context(&context, &mut lock_token.token().downgrade());
+                                #[cfg(feature = "wake_diag")]
+                                {
+                                    use core::sync::atomic::Ordering::Relaxed;
+                                    self.diag[1].fetch_add(1, Relaxed);
+                                    self.diag[2].store(tag as u64, Relaxed);
+                                    self.diag[3].store(diag_changed as u64, Relaxed);
+                                    self.diag[4].store(crate::context::wake_diag::now_ns(), Relaxed);
+                                }
                             }
                             _ => {
                                 states.remove(tag as usize);

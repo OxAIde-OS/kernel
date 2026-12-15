@@ -104,6 +104,9 @@ lpss_debug = []
 multi_core = ["acpi"]
 # Diagnostic: per-context wake-up -> running latency in /scheme/sys/wakeup (aarch64). Off by default.
 wake_stats = []
+# Diagnostic: who failed to wake whom; per-context block/unblock/timeout record and per-scheme request state in
+# /scheme/sys/wakediag (aarch64). Off by default (old-tracker#34).
+wake_diag = []
 # Diagnostic: ring of IRQ entry/post timestamps in /scheme/sys/irqtrace (aarch64). Off by default.
 irq_trace = []
 # Diagnostic: scheduler event ring in /scheme/sys/schedtrace (aarch64).

@@ -285,6 +285,8 @@ impl Context {
             crate::sched_trace::record(1, self.debug_id as u64, 0);
             self.status = Status::Blocked;
             self.status_reason = reason;
+            #[cfg(feature = "wake_diag")]
+            crate::context::wake_diag::blocked(self.debug_id, reason, self.wake);
             // DEBUG(spurious-eintr): forget the previous unblock, so a later wake-up that does not go through
             // unblock_no_ipi (signal, timeout, scheduler) shows as None instead of a stale location.
             self.last_unblock = None;
