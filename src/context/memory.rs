@@ -2677,6 +2677,8 @@ impl<'a> PageFaultCtx<'a> {
                         } else {
                             let result = cow(frame, info, RefKind::Cow)?;
                             if let Some(old_frame) = result.old_frame {
+                                // Futex waiters are keyed by physical address: wake the ones of the old frame.
+                                crate::syscall::futex::note_remap(old_frame.base());
                                 flusher.queue(old_frame, None, TlbShootdownActions::FREE);
                             }
                             result.new_frame
