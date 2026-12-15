@@ -15,7 +15,7 @@ use crate::{
 static LAST: AtomicU64 = AtomicU64::new(0);
 static ARMED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 // (context ptr, cpu time at first sight, first seen ns, already dumped)
-static TSEEN: Mutex<Vec<(usize, u128, u128)>> = Mutex::new(Vec::new());
+static TSEEN: Mutex<Vec<(usize, u128, u128, u32)>> = Mutex::new(Vec::new());
 static TCOWD_LAST_DUMP: AtomicU64 = AtomicU64::new(0);
 static HEARTBEAT: AtomicU64 = AtomicU64::new(0);
 static SEEN: Mutex<Vec<(usize, u128, u128, bool)>> = Mutex::new(Vec::new());
@@ -58,26 +58,23 @@ pub fn tick(token: &mut CleanLockToken) {
             };
             if g.name.as_str().contains("tcowd") {
                 tcowd.push(c.0.clone());
-                // Only sleepers with a timeout (the 1 s main loop, the 2 s probes/reporter) must run regularly.
-                if g.wake.is_some() {
-                    let p = Arc::as_ptr(&c.0) as usize;
-                    let t = g.active_cpu_time + g.sched_cpu_time;
-                    let mut seen = TSEEN.lock();
-                    match seen.iter_mut().find(|e| e.0 == p) {
-                        Some(e) if e.1 != t => {
-                            e.1 = t;
-                            e.2 = now;
-                        }
-                        Some(e) => {
-                            if now > e.2 + 5_000_000_000 {
-                                tcowd_sum = 1; // stuck sleeper: triggers the dump below
-                            }
-                        }
-                        None => seen.push((p, t, now)),
+                // Any tcowd context that used to make progress regularly (3+ CPU-time changes seen) and has
+                // not for 5 s: blocked on a futex / scheme call / network, or spinning (time changes then).
+                let p = Arc::as_ptr(&c.0) as usize;
+                let t = g.active_cpu_time + g.sched_cpu_time;
+                let mut seen = TSEEN.lock();
+                match seen.iter_mut().find(|e| e.0 == p) {
+                    Some(e) if e.1 != t => {
+                        e.1 = t;
+                        e.2 = now;
+                        e.3 += 1;
                     }
-                } else {
-                    let p = Arc::as_ptr(&c.0) as usize;
-                    TSEEN.lock().retain(|e| e.0 != p);
+                    Some(e) => {
+                        if e.3 >= 3 && now > e.2 + 5_000_000_000 {
+                            tcowd_sum = 1; // stuck: triggers the dump below
+                        }
+                    }
+                    None => seen.push((p, t, now, 0)),
                 }
             }
             // A user context that has never run at all (not even its first instruction), seen again 8 s
@@ -192,7 +189,7 @@ pub fn tick(token: &mut CleanLockToken) {
 
 fn dump_tcowd(now: u128, tcowd: &[Arc<ContextLock>], token: &mut CleanLockToken) {
     crate::scheme::user::debug_dump(token);
-    println!("LOSTWAKE tcowd: a tcowd sleeper has not run for 5 s (now {now})");
+    println!("LOSTWAKE tcowd: a tcowd context that ran regularly has not run for 5 s (now {now})");
     for c in tcowd {
         if let Some(g) = c.try_read(token.token()) {
             println!(
@@ -212,6 +209,9 @@ fn dump_tcowd(now: u128, tcowd: &[Arc<ContextLock>], token: &mut CleanLockToken)
                 g.active_cpu_time,
                 g.sched_cpu_time
             );
+            if let Some([a, b, c2, d, e, f, g2]) = g.current_syscall() {
+                println!("    in syscall: {}", crate::syscall::debug::format_call(a, b, c2, d, e, f, g2));
+            }
         } else {
             println!("  tcowd context locked");
         }
