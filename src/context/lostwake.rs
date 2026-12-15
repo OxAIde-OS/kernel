@@ -18,6 +18,7 @@ static ARMED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::n
 static TSEEN: Mutex<Vec<(usize, u128, u128, u32)>> = Mutex::new(Vec::new());
 static TCOWD_LAST_DUMP: AtomicU64 = AtomicU64::new(0);
 static HEARTBEAT: AtomicU64 = AtomicU64::new(0);
+static TCW_LAST: AtomicU64 = AtomicU64::new(0);
 static SEEN: Mutex<Vec<(usize, u128, u128, bool)>> = Mutex::new(Vec::new());
 
 
@@ -47,6 +48,11 @@ pub fn tick(token: &mut CleanLockToken) {
     let mut calls: Vec<(Arc<ContextLock>, u128)> = Vec::new();
     let mut tcowd: Vec<Arc<ContextLock>> = Vec::new();
     let mut tcowd_sum: u128 = 0;
+    // Unconditional compact per-context line for tcowd every 5 s (old-tracker#36): no trigger needed.
+    let want_tcw = now > TCW_LAST.load(Ordering::Relaxed) as u128 + 5_000_000_000;
+    if want_tcw {
+        TCW_LAST.store(now as u64, Ordering::Relaxed);
+    }
     {
         let Some(mut guard) = context::CONTEXTS.try_read(token.token()) else {
             return;
@@ -63,6 +69,26 @@ pub fn tick(token: &mut CleanLockToken) {
                 let p = Arc::as_ptr(&c.0) as usize;
                 let t = g.active_cpu_time + g.sched_cpu_time;
                 let mut seen = TSEEN.lock();
+                if want_tcw {
+                    let prev = seen.iter().find(|e| e.0 == p).map(|e| e.1).unwrap_or(t);
+                    let sys = g
+                        .current_syscall()
+                        .map(|[a, b, c2, d, e, f, g2]| crate::syscall::debug::format_call(a, b, c2, d, e, f, g2))
+                        .unwrap_or_default();
+                    let rip = g.regs().map(|r| r.instr_pointer()).unwrap_or(0);
+                    println!(
+                        "LOSTWAKE tcw: ctx {:x} {:?} '{}' sys [{}] dt {} us cpu {:?} run {} rip {:#x} wake {:?}",
+                        p & 0xffffff,
+                        g.status,
+                        g.status_reason,
+                        sys,
+                        (t - prev) / 1000,
+                        g.cpu_id,
+                        g.running,
+                        rip,
+                        g.wake.map(|w| (w as i128 - now as i128) / 1_000_000)
+                    );
+                }
                 match seen.iter_mut().find(|e| e.0 == p) {
                     Some(e) if e.1 != t => {
                         e.1 = t;
