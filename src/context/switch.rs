@@ -629,6 +629,22 @@ fn select_next_context(
         }
     }
 
+    // After a direct switch the current context is not the sched context. If it blocks with a
+    // timeout (nanosleep, futex/poll timeout) while the sched context is also blocked, only the
+    // *sched* context's wake-up time was registered above, so the current context never woke up
+    // again: a scheme daemon's thread that a caller direct-switched into and that then sleeps
+    // (tcowd's 1 s main loop: its TCO reload stopped and the machine reset). old-tracker#36
+    if let Some(cur) = cur_context_guard.as_ref() {
+        if !cur.status.is_runnable() {
+            if let Some(wake) = cur.wake {
+                contexts_data.timers.insert((
+                    wake,
+                    WeakContextRef(Arc::downgrade(ArcContextLockWriteGuard::rwlock(cur))),
+                ));
+            }
+        }
+    }
+
     let mut eligible_best = NextContextResult::None;
     let mut prev_is_eligible = false;
 
@@ -1176,6 +1192,17 @@ fn try_direct_switch_back_once(
         },
         None => None,
     };
+
+    // The context we leave may be blocked with a timeout (see select_next_context): schedule()
+    // is not running here, so register its wake-up time now.
+    if !prev_guard.status.is_runnable() {
+        if let Some(wake) = prev_guard.wake {
+            percpu.switch_internals.run_queue.lock().timers.insert((
+                wake,
+                WeakContextRef(Arc::downgrade(ArcContextLockWriteGuard::rwlock(&prev_guard))),
+            ));
+        }
+    }
 
     let was_idle = Arc::ptr_eq(
         ArcContextLockWriteGuard::rwlock(&prev_guard),
