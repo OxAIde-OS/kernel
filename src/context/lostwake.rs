@@ -15,6 +15,7 @@ use crate::{
 static LAST: AtomicU64 = AtomicU64::new(0);
 static ARMED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 // (context ptr, cpu time at first sight, first seen ns, already dumped)
+static TCOWD: Mutex<(u128, u128, bool)> = Mutex::new((0, 0, false));
 static SEEN: Mutex<Vec<(usize, u128, u128, bool)>> = Mutex::new(Vec::new());
 
 
@@ -42,6 +43,8 @@ pub fn tick(token: &mut CleanLockToken) {
 
     let mut late: Vec<(Arc<ContextLock>, u128)> = Vec::new();
     let mut calls: Vec<(Arc<ContextLock>, u128)> = Vec::new();
+    let mut tcowd: Vec<Arc<ContextLock>> = Vec::new();
+    let mut tcowd_sum: u128 = 0;
     {
         let Some(mut guard) = context::CONTEXTS.try_read(token.token()) else {
             return;
@@ -51,6 +54,10 @@ pub fn tick(token: &mut CleanLockToken) {
             let Some(g) = c.try_read(lt.token()) else {
                 continue;
             };
+            if g.name.as_str().contains("tcowd") {
+                tcowd_sum += g.active_cpu_time + g.sched_cpu_time;
+                tcowd.push(c.0.clone());
+            }
             // A user context that has never run at all (not even its first instruction), seen again 8 s
             // later: "forked context never started" (old-tracker#36).
             if g.userspace && g.active_cpu_time == 0 && g.sched_cpu_time == 0
@@ -67,6 +74,22 @@ pub fn tick(token: &mut CleanLockToken) {
             {
                 late.push((c.0.clone(), w));
             }
+        }
+    }
+
+    // tcowd's main thread must run at least once a second: if none of its contexts used CPU for 5 s, dump
+    // everything the scheduler knows about them (old-tracker#36).
+    if !tcowd.is_empty() {
+        let mut t = TCOWD.lock();
+        if t.0 != tcowd_sum {
+            *t = (tcowd_sum, now, false);
+        } else if !t.2 && now > t.1 + 5_000_000_000 {
+            t.2 = true;
+            drop(t);
+            dump_tcowd(now, &tcowd, token);
+        } else if t.2 && now > t.1 + 35_000_000_000 {
+            t.2 = false; // report again every 30 s while it stays stuck
+            t.1 = now - 5_000_000_000;
         }
     }
 
@@ -145,6 +168,62 @@ pub fn tick(token: &mut CleanLockToken) {
                     );
                 }
             }
+        }
+    }
+}
+
+fn dump_tcowd(now: u128, tcowd: &[Arc<ContextLock>], token: &mut CleanLockToken) {
+    println!("LOSTWAKE tcowd: no tcowd context used CPU for 5 s (now {now})");
+    for c in tcowd {
+        if let Some(g) = c.try_read(token.token()) {
+            println!(
+                "  tcowd pid {} {:?} reason '{}' wake {:?} (in {} ms) cpu {:?} run {} sched {} queued {} user {} aff {} last_unblock {:?} times {} {}",
+                g.pid,
+                g.status,
+                g.status_reason,
+                g.wake,
+                g.wake.map(|w| (w as i128 - now as i128) / 1_000_000).unwrap_or(0),
+                g.cpu_id,
+                g.running,
+                g.currently_scheduled,
+                g.queue_key.is_some(),
+                g.userspace,
+                g.sched_affinity,
+                g.last_unblock,
+                g.active_cpu_time,
+                g.sched_cpu_time
+            );
+        } else {
+            println!("  tcowd context locked");
+        }
+    }
+    for p in crate::percpu::all_percpu_blocks() {
+        let si = &p.switch_internals;
+        let Some(rq) = si.run_queue.try_lock() else {
+            println!("  cpu {:?}: run queue locked", p.cpu_id);
+            continue;
+        };
+        println!(
+            "  cpu {:?}: queue {} (len atomic {}) timers {} v {} stealable {}",
+            p.cpu_id,
+            rq.queue.len(),
+            si.queue_len.load(Ordering::Relaxed),
+            rq.timers.len(),
+            rq.v,
+            si.stealable.load(Ordering::Relaxed)
+        );
+        for (k, v) in rq.queue.iter().take(8) {
+            let name = v
+                .context_ref
+                .upgrade()
+                .and_then(|c| c.try_read(token.token()).map(|g| (g.pid, g.name.as_str().chars().take(40).collect::<alloc::string::String>())));
+            println!("    queued vd {} {:?}", k.vd, name);
+        }
+        for (w, c) in rq.timers.iter().take(8) {
+            let name = c
+                .upgrade()
+                .and_then(|c| c.try_read(token.token()).map(|g| (g.pid, g.name.as_str().chars().take(40).collect::<alloc::string::String>())));
+            println!("    timer in {} ms {:?}", (*w as i128 - now as i128) / 1_000_000, name);
         }
     }
 }
