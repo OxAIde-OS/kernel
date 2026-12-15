@@ -48,6 +48,57 @@ pub struct FutexEntry {
 static FUTEXES: Mutex<L1, FutexList> =
     Mutex::new(FutexList::with_hasher(DefaultHashBuilder::new()));
 
+/// Physical frames that a copy-on-write fault replaced in some address space since the last futex
+/// call. Futex waiters are keyed by physical address; after fork() the parent's next write to a
+/// shared page (the unlock of a mutex another thread waits on) gets a NEW frame, so the FUTEX_WAKE
+/// looks at the new address and the waiters sleeping at the old one are never woken (forkstress, #36).
+/// The fault handler holds the address space lock, which must not be taken before FUTEXES, so it only
+/// records the frame here; every futex call wakes the waiters of recorded frames first (spurious
+/// wake-ups are allowed: userspace re-checks the word).
+static REMAPPED: spin::Mutex<Vec<PhysicalAddress>> = spin::Mutex::new(Vec::new());
+static REMAPPED_OVERFLOW: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+pub fn note_remap(old: PhysicalAddress) {
+    let mut v = REMAPPED.lock();
+    if v.len() >= 4096 {
+        REMAPPED_OVERFLOW.store(true, Ordering::Relaxed);
+    } else {
+        v.push(old);
+    }
+}
+
+fn wake_remapped(token: &mut CleanLockToken) {
+    let overflow = REMAPPED_OVERFLOW.swap(false, Ordering::Relaxed);
+    let list = {
+        let mut v = REMAPPED.lock();
+        if v.is_empty() && !overflow {
+            return;
+        }
+        core::mem::take(&mut *v)
+    };
+    let mut futexes_lock = FUTEXES.lock(token.token());
+    let (futexes_map, mut lock_token) = futexes_lock.token_split();
+    let mut wake_entries = |entries: Vec<FutexEntry>| {
+        for e in entries {
+            if let Some(ctx) = e.context_lock.upgrade() {
+                unblock_context(&ctx, &mut lock_token.token().downgrade());
+            }
+        }
+    };
+    if overflow {
+        let all: Vec<_> = futexes_map.drain().collect();
+        for (_, entries) in all {
+            wake_entries(entries);
+        }
+    } else {
+        for phys in list {
+            if let Some(entries) = futexes_map.remove(&phys) {
+                wake_entries(entries);
+            }
+        }
+    }
+}
+
 pub fn get_futex_stat(token: &mut CleanLockToken) -> (usize, usize) {
     let mut regc = 0;
     let mut regl = 0;
@@ -81,6 +132,8 @@ pub fn futex(
     _addr2: usize,
     token: &mut CleanLockToken,
 ) -> Result<usize> {
+    wake_remapped(token);
+
     let target_virtaddr = VirtualAddress::new(addr);
     let page = Page::containing_address(target_virtaddr);
 
