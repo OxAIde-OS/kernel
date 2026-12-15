@@ -178,6 +178,30 @@ const DEF_ALLOW_DIRECT_SWITCH: bool = true;
 
 static DEBUG_INNERS: spin::Mutex<Vec<Weak<UserInner>>> = spin::Mutex::new(Vec::new());
 
+/// Responses stored while the caller could NOT be woken (unblock_context returned false: the caller was not
+/// Blocked at that moment). Removed again when the caller claims the response; what stays is a response nobody
+/// picked up, with the caller's state at the time (old-tracker#36: procmgr responded-unclaimed grows).
+static UNWOKEN: spin::Mutex<Vec<(usize, u32, alloc::string::String)>> = spin::Mutex::new(Vec::new());
+static UNWOKEN_N: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+fn unwoken_add(scheme: usize, tag: u32, info: alloc::string::String) {
+    let mut v = UNWOKEN.lock();
+    if v.len() >= 64 {
+        v.remove(0);
+    }
+    v.push((scheme, tag, info));
+    UNWOKEN_N.store(v.len(), core::sync::atomic::Ordering::Relaxed);
+}
+
+fn unwoken_claim(scheme: usize, tag: u32) {
+    if UNWOKEN_N.load(core::sync::atomic::Ordering::Relaxed) == 0 {
+        return;
+    }
+    let mut v = UNWOKEN.lock();
+    v.retain(|e| !(e.0 == scheme && e.1 == tag));
+    UNWOKEN_N.store(v.len(), core::sync::atomic::Ordering::Relaxed);
+}
+
 pub fn register_debug(inner: &Arc<UserInner>) {
     let mut v = DEBUG_INNERS.lock();
     v.retain(|w| w.strong_count() > 0);
@@ -188,6 +212,9 @@ pub fn register_debug(inner: &Arc<UserInner>) {
 /// its queue unread, and how many callers wait for a response. A caller waiting while the handler idles
 /// shows whether the request is still queued (reader not woken) or was taken and never answered.
 pub fn debug_dump(token: &mut CleanLockToken) {
+    for (scheme, tag, info) in UNWOKEN.lock().iter() {
+        println!("  UNWOKEN response scheme {} tag {}: {}", scheme, tag, info);
+    }
     let list: Vec<Arc<UserInner>> = DEBUG_INNERS.lock().iter().filter_map(|w| w.upgrade()).collect();
     for u in list {
         let todo = u.todo.debug_len(token);
@@ -509,6 +536,7 @@ impl UserInner {
 
                         State::Responded(response) => {
                             states.remove(sqe.tag as usize);
+                            unwoken_claim(self.scheme_id.get(), sqe.tag);
                             return Ok(response);
                         }
                     },
@@ -1104,7 +1132,17 @@ impl UserInner {
                         match context.upgrade() {
                             Some(context) => {
                                 *o = State::Responded(response);
-                                unblock_context(&context, &mut lock_token.token().downgrade());
+                                if !unblock_context(&context, &mut lock_token.token().downgrade()) {
+                                    let info = match context.try_read(lock_token.token()) {
+                                        Some(g) => alloc::format!(
+                                            "caller ctx {} pid {} '{}' status {:?} reason '{}' running {} cpu {:?} sched {}",
+                                            g.debug_id, g.pid, g.name.as_str().chars().take(24).collect::<alloc::string::String>(),
+                                            g.status, g.status_reason, g.running, g.cpu_id, g.currently_scheduled
+                                        ),
+                                        None => alloc::string::String::from("caller locked"),
+                                    };
+                                    unwoken_add(self.scheme_id.get(), tag, info);
+                                }
                             }
                             _ => {
                                 states.remove(tag as usize);
