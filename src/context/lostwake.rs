@@ -177,7 +177,7 @@ fn dump_tcowd(now: u128, tcowd: &[Arc<ContextLock>], token: &mut CleanLockToken)
     for c in tcowd {
         if let Some(g) = c.try_read(token.token()) {
             println!(
-                "  tcowd pid {} {:?} reason '{}' wake {:?} (in {} ms) cpu {:?} run {} sched {} queued {} user {} aff {} last_unblock {:?} times {} {}",
+                "  tcowd pid {} {:?} reason '{}' wake {:?} (in {} ms) cpu {:?} run {} sched {} queued {} user {} aff {:?} last_unblock {:?} times {} {}",
                 g.pid,
                 g.status,
                 g.status_reason,
