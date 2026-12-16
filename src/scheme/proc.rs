@@ -167,6 +167,37 @@ struct Handle {
 }
 pub struct ProcScheme;
 
+/// ctx_leak diagnostic: the proc-scheme handles that hold a strong reference to `ctx`, as `kind#id` strings.
+#[cfg(feature = "ctx_leak")]
+pub fn ctx_handles(ctx: &Arc<ContextLock>, token: &mut CleanLockToken) -> alloc::string::String {
+    let g = HANDLES.read(token.token());
+    let mut out = alloc::string::String::new();
+    for (id, h) in g.iter() {
+        if Arc::ptr_eq(&h.context, ctx) {
+            let k = match &h.kind {
+                ContextHandle::Authority => "Authority",
+                ContextHandle::Attr => "Attr",
+                ContextHandle::Status { .. } => "Status",
+                ContextHandle::Regs(_) => "Regs",
+                ContextHandle::Sighandler => "Sighandler",
+                ContextHandle::Start => "Start",
+                ContextHandle::NewFiletable { .. } => "NewFiletable",
+                ContextHandle::Filetable { .. } => "Filetable",
+                ContextHandle::AddrSpace { .. } => "AddrSpace",
+                ContextHandle::CurrentAddrSpace => "CurrentAddrSpace",
+                ContextHandle::AwaitingAddrSpaceChange { .. } => "AwaitingAddrSpaceChange",
+                ContextHandle::CurrentFiletable => "CurrentFiletable",
+                ContextHandle::AwaitingFiletableChange { .. } => "AwaitingFiletableChange",
+                ContextHandle::OpenViaDup => "OpenViaDup",
+                ContextHandle::SchedAffinity => "SchedAffinity",
+                ContextHandle::MmapMinAddr(_) => "MmapMinAddr",
+            };
+            out += &alloc::format!(" {}#{}", k, id);
+        }
+    }
+    out
+}
+
 static NEXT_ID: AtomicUsize = AtomicUsize::new(1);
 static HANDLES: RwLock<L1, HashMap<usize, Handle>> =
     RwLock::new(HashMap::with_hasher(DefaultHashBuilder::new()));
@@ -1326,6 +1357,11 @@ impl ContextHandle {
                                 }
                             }
                             drop(context);
+                            // The exiting thread never returns to close this status handle (the user-side fd
+                            // stays in the shared fd table), and the handle holds the strong reference that keeps
+                            // the dead Context alive forever: drop it here (old-tracker#36: ~1.1 KB of kernel
+                            // heap leaked per exited thread).
+                            HANDLES.write(token.token()).remove(&id);
                             crate::syscall::exit_this_context(None, token);
                         } else {
                             let cpu_id = {
@@ -1409,6 +1445,11 @@ impl ContextHandle {
                                 }
                             }
                             drop(context);
+                            // The exiting thread never returns to close this status handle (the user-side fd
+                            // stays in the shared fd table), and the handle holds the strong reference that keeps
+                            // the dead Context alive forever: drop it here (old-tracker#36: ~1.1 KB of kernel
+                            // heap leaked per exited thread).
+                            HANDLES.write(token.token()).remove(&id);
                             crate::syscall::exit_this_context(None, token);
                         } else {
                             Err(Error::new(EPERM))

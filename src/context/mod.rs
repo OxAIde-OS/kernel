@@ -401,6 +401,8 @@ pub fn spawn(
     context.userspace = userspace_allowed;
 
     let context_lock = Arc::new(ContextLock::new(context));
+    #[cfg(feature = "ctx_leak")]
+    ALL_CONTEXTS.lock().push(Arc::downgrade(&context_lock));
     let context_ref = ContextRef(Arc::clone(&context_lock));
     contexts_mut(token.downgrade()).insert(context_ref);
 
@@ -471,4 +473,39 @@ pub fn get_contexts_stats(token: &mut CleanLockToken) -> [usize; 6] {
         syscall_switches,
         idling_cpu,
     ]
+}
+
+#[cfg(feature = "ctx_leak")]
+pub static ALL_CONTEXTS: spin::Mutex<alloc::vec::Vec<alloc::sync::Weak<ContextLock>>> = spin::Mutex::new(alloc::vec::Vec::new());
+
+/// Contexts that are no longer in the context list but still have strong references.
+#[cfg(feature = "ctx_leak")]
+pub fn ctx_leak_report(token: &mut CleanLockToken) -> alloc::string::String {
+    use alloc::{format, string::String, vec::Vec};
+    let all: Vec<_> = {
+        let mut g = ALL_CONTEXTS.lock();
+        g.retain(|w| w.strong_count() > 0);
+        g.iter().filter_map(|w| w.upgrade()).collect()
+    };
+    let listed: alloc::collections::BTreeSet<usize> =
+        contexts(token.token().downgrade()).iter().map(|c| Arc::as_ptr(&c.0) as usize).collect();
+    let mut out = String::new();
+    let mut n = 0usize;
+    for c in all.iter() {
+        if listed.contains(&(Arc::as_ptr(c) as usize)) {
+            continue;
+        }
+        n += 1;
+        if n <= 12 {
+            let hs = crate::scheme::proc::ctx_handles(c, token);
+            let g = c.read(token.token());
+            out += &format!(
+                "ctxleak: id {} strong {} weak {} status {:?} reason {} files_strong {} has_as {} owner {:?} name {} handles{}\n",
+                g.debug_id, Arc::strong_count(c) - 1, Arc::weak_count(c), g.status, g.status_reason,
+                Arc::strong_count(&g.files), g.addr_space.is_some(), g.owner_proc_id, g.name.as_str(),
+                hs,
+            );
+        }
+    }
+    format!("ctxleak_total: {}\n", n) + &out
 }

@@ -133,6 +133,8 @@ heap_sites = ["heap_stats"]
 heap_sizeclass = []
 # Live-pipe listing (creator, which ends are alive) in /scheme/sys/stat (old-tracker#27).
 pipe_debug = []
+# Registry of every spawned context; sys:stat lists those that left the context list but are still referenced (old-tracker#36 heap object leak).
+ctx_leak = []
 # preempt_wake split in its two hooks (debugging the hog starvation): syscall exit only / EL0 IRQ exit only.
 preempt_wake_sys = []
 preempt_wake_irq = []
