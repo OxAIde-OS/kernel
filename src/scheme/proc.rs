@@ -167,6 +167,41 @@ struct Handle {
 }
 pub struct ProcScheme;
 
+/// The exiting thread's status handle was just removed from HANDLES; also remove the fd-table entry it was written
+/// through (the thread passes the fd; its user-table index is released by the thread itself before the write).
+/// Skipped unless the entry still is this very handle, because the freed index may already have been reused.
+fn drop_exit_status_fd(fd: Option<usize>, id: usize, token: &mut CleanLockToken) {
+    let Some(fd) = fd else { return };
+    let fh = FileHandle::from(fd);
+    let current_lock = context::current();
+    let file = {
+        let mut current = current_lock.read(token.token());
+        let (ctx, mut tok) = current.token_split();
+        ctx.get_file(fh, &mut tok)
+    };
+    let Some(file) = file else { return };
+    let is_ours = {
+        let desc = file.description.read(token.token());
+        desc.number == id
+            && desc
+                .scheme_ref
+                .upgrade()
+                .is_ok_and(|s| matches!(s, KernelSchemes::Global(GlobalSchemes::Proc)))
+    };
+    drop(file);
+    if !is_ours {
+        return;
+    }
+    let removed = {
+        let mut current = current_lock.read(token.token());
+        let (ctx, mut tok) = current.token_split();
+        ctx.remove_file(fh, &mut tok)
+    };
+    if let Some(f) = removed {
+        let _ = f.close(token);
+    }
+}
+
 /// ctx_leak diagnostic: the proc-scheme handles that hold a strong reference to `ctx`, as `kind#id` strings.
 #[cfg(feature = "ctx_leak")]
 pub fn ctx_handles(ctx: &Arc<ContextLock>, token: &mut CleanLockToken) -> alloc::string::String {
@@ -1338,9 +1373,12 @@ impl ContextHandle {
                             //trace!("FORCEKILL SELF {} {}", context.read().debug_id, context.read().pid);
                             // The following functionality simplifies the cleanup step when detached threads
                             // terminate.
+                            let mut status_fd = None;
                             if let Some(post_unmap) = args.next() {
                                 let base = post_unmap?;
                                 let size = args.next().ok_or(Error::new(EINVAL))??;
+                                // Optional: the fd this handle was written through, so its fd-table entry can go too.
+                                status_fd = args.next().and_then(|r| r.ok());
 
                                 if size > 0 {
                                     let addrsp = AddrSpace::current()?;
@@ -1362,6 +1400,7 @@ impl ContextHandle {
                             // the dead Context alive forever: drop it here (old-tracker#36: ~1.1 KB of kernel
                             // heap leaked per exited thread).
                             HANDLES.write(token.token()).remove(&id);
+                            drop_exit_status_fd(status_fd, id, token);
                             crate::syscall::exit_this_context(None, token);
                         } else {
                             let cpu_id = {
@@ -1426,9 +1465,12 @@ impl ContextHandle {
                             //trace!("FORCEKILL SELF {} {}", context.read().debug_id, context.read().pid);
                             // The following functionality simplifies the cleanup step when detached threads
                             // terminate.
+                            let mut status_fd = None;
                             if let Some(post_unmap) = args.next() {
                                 let base = post_unmap?;
                                 let size = args.next().ok_or(Error::new(EINVAL))??;
+                                // Optional: the fd this handle was written through, so its fd-table entry can go too.
+                                status_fd = args.next().and_then(|r| r.ok());
 
                                 if size > 0 {
                                     let addrsp = AddrSpace::current()?;
@@ -1450,6 +1492,7 @@ impl ContextHandle {
                             // the dead Context alive forever: drop it here (old-tracker#36: ~1.1 KB of kernel
                             // heap leaked per exited thread).
                             HANDLES.write(token.token()).remove(&id);
+                            drop_exit_status_fd(status_fd, id, token);
                             crate::syscall::exit_this_context(None, token);
                         } else {
                             Err(Error::new(EPERM))
