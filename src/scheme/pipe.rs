@@ -129,6 +129,17 @@ impl KernelScheme for PipeScheme {
     fn close(&self, id: usize, token: &mut CleanLockToken) -> Result<()> {
         let (is_write_not_read, key) = from_raw_id(id);
 
+        // A scheme-root handle (open("/scheme/pipe/scheme-root") or scheme_root()) is a PIPES entry
+        // of its own that get_pipe() does not see; without this it was never removed on close and
+        // PIPES grew by one entry per namespace/session that opened it (old-tracker#36).
+        {
+            let mut pipes = PIPES.write(token.token());
+            if let Some(Handle::SchemeRoot) = pipes.get(&key) {
+                pipes.remove(&key);
+                return Ok(());
+            }
+        }
+
         let pipe = Self::get_pipe(key, token)?;
         let scheme_id = GlobalSchemes::Pipe.scheme_id();
 
