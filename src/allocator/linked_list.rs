@@ -36,7 +36,10 @@ impl Allocator {
 unsafe impl GlobalAlloc for Allocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         let t0 = tsc();
-        let r = unsafe { self.alloc_inner(layout) };
+        let r = match class_of(&layout) {
+            Some(i) => unsafe { self.class_alloc(i) },
+            None => unsafe { self.alloc_inner(layout) },
+        };
         ALLOC_CYC.fetch_add(tsc().wrapping_sub(t0), Ordering::Relaxed);
         ALLOC_CNT.fetch_add(1, Ordering::Relaxed);
         r
@@ -44,13 +47,75 @@ unsafe impl GlobalAlloc for Allocator {
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
         let t0 = tsc();
-        unsafe { self.dealloc_inner(ptr, layout) };
+        match class_of(&layout) {
+            Some(i) => {
+                let mut h = FREE[i].lock();
+                unsafe { *(ptr as *mut *mut u8) = h.0 };
+                h.0 = ptr;
+            }
+            None => unsafe { self.dealloc_inner(ptr, layout) },
+        }
         DEALLOC_CYC.fetch_add(tsc().wrapping_sub(t0), Ordering::Relaxed);
         DEALLOC_CNT.fetch_add(1, Ordering::Relaxed);
     }
 }
 
+// Size-class free lists in front of the first-fit heap (old-tracker#36).
+//
+// linked_list_allocator is O(number of holes) per alloc/dealloc behind one global spin lock; under
+// fork/thread churn the hole list fragments and alloc/dealloc grew from ~100 to 15k-33k cycles
+// (QEMU, 2400 forks), slowing everything that allocates in the kernel. Small blocks are now recycled
+// per size class (never returned to the heap), so the hot churn no longer touches the hole list.
+const NUM_CLASSES: usize = 8; // 16, 32, ... 2048
+const MAX_CLASS_ALIGN: usize = 64;
+
+struct Head(*mut u8);
+unsafe impl Send for Head {}
+
+static FREE: [Mutex<Head>; NUM_CLASSES] = [const { Mutex::new(Head(core::ptr::null_mut())) }; NUM_CLASSES];
+
+#[inline]
+fn class_of(layout: &Layout) -> Option<usize> {
+    if layout.align() > MAX_CLASS_ALIGN {
+        return None;
+    }
+    let sz = core::cmp::max(layout.size(), layout.align()).max(16);
+    if sz > (16 << (NUM_CLASSES - 1)) {
+        return None;
+    }
+    Some((sz.next_power_of_two().trailing_zeros() - 4) as usize)
+}
+
 impl Allocator {
+    unsafe fn class_alloc(&self, i: usize) -> *mut u8 {
+        let csz = 16usize << i;
+        loop {
+            {
+                let mut h = FREE[i].lock();
+                if !h.0.is_null() {
+                    let p = h.0;
+                    h.0 = unsafe { *(p as *mut *mut u8) };
+                    return p;
+                }
+            }
+            // Refill: carve a chunk of blocks out of the heap (heap lock taken without the class lock).
+            let n = (4096 / csz).max(2);
+            let chunk = unsafe {
+                Layout::from_size_align_unchecked(csz * n, core::cmp::min(csz, MAX_CLASS_ALIGN))
+            };
+            let base = unsafe { self.alloc_inner(chunk) };
+            if base.is_null() {
+                return base;
+            }
+            let mut h = FREE[i].lock();
+            for k in 0..n {
+                let b = unsafe { base.add(k * csz) };
+                unsafe { *(b as *mut *mut u8) = h.0 };
+                h.0 = b;
+            }
+        }
+    }
+
     unsafe fn alloc_inner(&self, layout: Layout) -> *mut u8 {
         unsafe {
             while let Some(ref mut heap) = *HEAP.lock() {
