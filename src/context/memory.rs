@@ -103,7 +103,7 @@ impl UnmapResult {
         let funmap_result = scheme_res
             .and_then(|scheme| scheme.kfunmap(number, base_offset, self.size, self.flags, token));
 
-        if let Ok(fd) = Arc::try_unwrap(description) {
+        if let Some(fd) = Arc::into_inner(description) {
             fd.into_inner().try_close(token)?;
         }
         funmap_result?;
