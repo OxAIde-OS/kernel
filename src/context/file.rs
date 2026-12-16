@@ -143,3 +143,24 @@ impl FileDescriptor {
         Ok(())
     }
 }
+
+/// ctx_leak: live FileDescription objects (counted when created by open/dup, decremented on Drop).
+#[cfg(feature = "ctx_leak")]
+pub static FD_LIVE: core::sync::atomic::AtomicIsize = core::sync::atomic::AtomicIsize::new(0);
+#[cfg(feature = "ctx_leak")]
+impl Drop for FileDescription {
+    fn drop(&mut self) {
+        FD_LIVE.fetch_sub(1, core::sync::atomic::Ordering::Relaxed);
+    }
+}
+#[cfg(feature = "ctx_leak")]
+pub static ALL_DESCS: spin::Mutex<alloc::vec::Vec<alloc::sync::Weak<LockedFileDescription>>> =
+    spin::Mutex::new(alloc::vec::Vec::new());
+pub fn counted(d: Arc<LockedFileDescription>) -> Arc<LockedFileDescription> {
+    #[cfg(feature = "ctx_leak")]
+    {
+        FD_LIVE.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        ALL_DESCS.lock().push(Arc::downgrade(&d));
+    }
+    d
+}

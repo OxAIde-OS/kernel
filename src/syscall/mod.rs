@@ -283,6 +283,11 @@ pub fn syscall(
     #[cfg(feature = "ctx_diag")]
     ctxring::rec(1, a as u64, alloc::sync::Arc::as_ptr(&*crate::context::current()) as u64 >> 4);
     let result = inner(a, b, c, d, e, f, g, token);
+    // A context that killed itself from inside the syscall (a thread exiting through its status handle) leaves here,
+    // after the frames of `inner` have dropped everything they owned.
+    if PercpuBlock::current().switch_internals.being_sigkilled.get() {
+        crate::syscall::process::exit_this_context(None, token);
+    }
     #[cfg(feature = "ctx_diag")]
     {
         ctxring::rec(2, a as u64, alloc::sync::Arc::as_ptr(&*crate::context::current()) as u64 >> 4);
