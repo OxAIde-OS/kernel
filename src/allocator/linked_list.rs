@@ -25,6 +25,7 @@ pub static CLASS_CYC: AtomicU64 = AtomicU64::new(0); // alloc+dealloc through si
 pub static CLASS_CNT: AtomicU64 = AtomicU64::new(0);
 pub static FALL_CYC: AtomicU64 = AtomicU64::new(0); // alloc+dealloc falling through to the heap
 pub static FALL_CNT: AtomicU64 = AtomicU64::new(0);
+pub static LIVE: [core::sync::atomic::AtomicI64; 12] = [const { core::sync::atomic::AtomicI64::new(0) }; 12]; // live objects per class index (16<<i bytes); [11] = fallthrough
 pub static FALL_SIZES: [AtomicU64; 24] = [const { AtomicU64::new(0) }; 24]; // alloc count by ceil(log2(size)); [23] = align > 64
 
 static HEAP: Mutex<Option<Heap>> = Mutex::new(None);
@@ -55,6 +56,9 @@ unsafe impl GlobalAlloc for Allocator {
                 unsafe { self.alloc_inner(layout) }
             }
         };
+        if !r.is_null() {
+            LIVE[cls.unwrap_or(11)].fetch_add(1, Ordering::Relaxed);
+        }
         let dt = tsc().wrapping_sub(t0);
         if cls.is_some() {
             CLASS_CYC.fetch_add(dt, Ordering::Relaxed);
@@ -79,6 +83,7 @@ unsafe impl GlobalAlloc for Allocator {
             }
             None => unsafe { self.dealloc_inner(ptr, layout) },
         }
+        LIVE[cls_d.unwrap_or(11)].fetch_sub(1, Ordering::Relaxed);
         let dt = tsc().wrapping_sub(t0);
         if cls_d.is_some() {
             CLASS_CYC.fetch_add(dt, Ordering::Relaxed);

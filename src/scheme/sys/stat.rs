@@ -41,6 +41,7 @@ pub fn resource(token: &mut CleanLockToken) -> Result<Vec<u8>> {
         heap_class: {} {}\n\
         heap_fall: {} {}\n\
         heap_fall_sizes: {}\n\
+        heap_live: {}\n\
         timeout_subscribers: {timeout_subs}\n",
         get_cpu_stats(),
         get_irq_stats(),
@@ -61,6 +62,15 @@ pub fn resource(token: &mut CleanLockToken) -> Result<Vec<u8>> {
                 if n != 0 {
                     let _ = write!(o, "{}:{} ", b, n);
                 }
+            }
+            o
+        },
+        {
+            use core::fmt::Write;
+            let mut o = String::new();
+            for (i, c) in crate::allocator::linked_list::LIVE.iter().enumerate() {
+                let n = c.load(core::sync::atomic::Ordering::Relaxed);
+                let _ = write!(o, "{}:{} ", if i == 11 { 0 } else { 16usize << i }, n);
             }
             o
         },
