@@ -76,6 +76,12 @@ pub fn resource(token: &mut CleanLockToken) -> Result<Vec<u8>> {
         },
     );
 
+    #[cfg(feature = "ctx_leak")]
+    let res = {
+        let mut res = res;
+        res.push_str(&crate::context::ctx_leak_report(token));
+        res
+    };
     Ok(res.into_bytes())
 }
 
