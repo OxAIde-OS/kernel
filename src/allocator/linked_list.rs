@@ -58,6 +58,9 @@ unsafe impl GlobalAlloc for Allocator {
         };
         if !r.is_null() {
             LIVE[cls.unwrap_or(11)].fetch_add(1, Ordering::Relaxed);
+            if cls == Some(2) {
+                super::track64::on_alloc(r as usize);
+            }
         }
         let dt = tsc().wrapping_sub(t0);
         if cls.is_some() {
@@ -75,6 +78,9 @@ unsafe impl GlobalAlloc for Allocator {
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
         let t0 = tsc();
         let cls_d = class_of(&layout);
+        if cls_d == Some(2) {
+            super::track64::on_dealloc(ptr as usize);
+        }
         match cls_d {
             Some(i) => {
                 let mut h = FREE[i].lock();

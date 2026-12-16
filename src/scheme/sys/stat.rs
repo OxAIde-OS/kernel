@@ -82,6 +82,8 @@ pub fn resource(token: &mut CleanLockToken) -> Result<Vec<u8>> {
         res.push_str(&crate::context::ctx_leak_report(token));
         res
     };
+    let mut res = res;
+    crate::allocator::track64::write_report(&mut res);
     Ok(res.into_bytes())
 }
 
