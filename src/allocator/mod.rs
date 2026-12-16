@@ -3,6 +3,7 @@ use rmm::{Flusher, FrameAllocator, PageFlushAll};
 
 pub use self::linked_list::Allocator;
 pub(crate) mod linked_list;
+pub(crate) mod track64;
 
 /// Size of kernel heap
 const KERNEL_HEAP_SIZE: usize = ::rmm::MEGABYTE;
