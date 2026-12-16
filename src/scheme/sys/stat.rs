@@ -38,6 +38,9 @@ pub fn resource(token: &mut CleanLockToken) -> Result<Vec<u8>> {
         pipe_subcribers: {pipe_subs}\n\
         heap_alloc: {} {}\n\
         heap_dealloc: {} {}\n\
+        heap_class: {} {}\n\
+        heap_fall: {} {}\n\
+        heap_fall_sizes: {}\n\
         timeout_subscribers: {timeout_subs}\n",
         get_cpu_stats(),
         get_irq_stats(),
@@ -46,6 +49,21 @@ pub fn resource(token: &mut CleanLockToken) -> Result<Vec<u8>> {
         crate::allocator::linked_list::ALLOC_CNT.load(core::sync::atomic::Ordering::Relaxed),
         crate::allocator::linked_list::DEALLOC_CYC.load(core::sync::atomic::Ordering::Relaxed),
         crate::allocator::linked_list::DEALLOC_CNT.load(core::sync::atomic::Ordering::Relaxed),
+        crate::allocator::linked_list::CLASS_CYC.load(core::sync::atomic::Ordering::Relaxed),
+        crate::allocator::linked_list::CLASS_CNT.load(core::sync::atomic::Ordering::Relaxed),
+        crate::allocator::linked_list::FALL_CYC.load(core::sync::atomic::Ordering::Relaxed),
+        crate::allocator::linked_list::FALL_CNT.load(core::sync::atomic::Ordering::Relaxed),
+        {
+            use core::fmt::Write;
+            let mut o = String::new();
+            for (b, c) in crate::allocator::linked_list::FALL_SIZES.iter().enumerate() {
+                let n = c.load(core::sync::atomic::Ordering::Relaxed);
+                if n != 0 {
+                    let _ = write!(o, "{}:{} ", b, n);
+                }
+            }
+            o
+        },
     );
 
     Ok(res.into_bytes())

@@ -21,6 +21,12 @@ fn tsc() -> u64 {
     0
 }
 
+pub static CLASS_CYC: AtomicU64 = AtomicU64::new(0); // alloc+dealloc through size classes
+pub static CLASS_CNT: AtomicU64 = AtomicU64::new(0);
+pub static FALL_CYC: AtomicU64 = AtomicU64::new(0); // alloc+dealloc falling through to the heap
+pub static FALL_CNT: AtomicU64 = AtomicU64::new(0);
+pub static FALL_SIZES: [AtomicU64; 24] = [const { AtomicU64::new(0) }; 24]; // alloc count by ceil(log2(size)); [23] = align > 64
+
 static HEAP: Mutex<Option<Heap>> = Mutex::new(None);
 
 pub struct Allocator;
@@ -36,18 +42,36 @@ impl Allocator {
 unsafe impl GlobalAlloc for Allocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         let t0 = tsc();
-        let r = match class_of(&layout) {
+        let cls = class_of(&layout);
+        let r = match cls {
             Some(i) => unsafe { self.class_alloc(i) },
-            None => unsafe { self.alloc_inner(layout) },
+            None => {
+                let b = if layout.align() > MAX_CLASS_ALIGN {
+                    23
+                } else {
+                    (layout.size().max(1).next_power_of_two().trailing_zeros() as usize).min(22)
+                };
+                FALL_SIZES[b].fetch_add(1, Ordering::Relaxed);
+                unsafe { self.alloc_inner(layout) }
+            }
         };
-        ALLOC_CYC.fetch_add(tsc().wrapping_sub(t0), Ordering::Relaxed);
+        let dt = tsc().wrapping_sub(t0);
+        if cls.is_some() {
+            CLASS_CYC.fetch_add(dt, Ordering::Relaxed);
+            CLASS_CNT.fetch_add(1, Ordering::Relaxed);
+        } else {
+            FALL_CYC.fetch_add(dt, Ordering::Relaxed);
+            FALL_CNT.fetch_add(1, Ordering::Relaxed);
+        }
+        ALLOC_CYC.fetch_add(dt, Ordering::Relaxed);
         ALLOC_CNT.fetch_add(1, Ordering::Relaxed);
         r
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
         let t0 = tsc();
-        match class_of(&layout) {
+        let cls_d = class_of(&layout);
+        match cls_d {
             Some(i) => {
                 let mut h = FREE[i].lock();
                 unsafe { *(ptr as *mut *mut u8) = h.0 };
@@ -55,7 +79,15 @@ unsafe impl GlobalAlloc for Allocator {
             }
             None => unsafe { self.dealloc_inner(ptr, layout) },
         }
-        DEALLOC_CYC.fetch_add(tsc().wrapping_sub(t0), Ordering::Relaxed);
+        let dt = tsc().wrapping_sub(t0);
+        if cls_d.is_some() {
+            CLASS_CYC.fetch_add(dt, Ordering::Relaxed);
+            CLASS_CNT.fetch_add(1, Ordering::Relaxed);
+        } else {
+            FALL_CYC.fetch_add(dt, Ordering::Relaxed);
+            FALL_CNT.fetch_add(1, Ordering::Relaxed);
+        }
+        DEALLOC_CYC.fetch_add(dt, Ordering::Relaxed);
         DEALLOC_CNT.fetch_add(1, Ordering::Relaxed);
     }
 }
