@@ -136,7 +136,7 @@ impl FileDescriptor {
             }
         }
 
-        if let Ok(file) = Arc::try_unwrap(self.description).map(RwLock::into_inner) {
+        if let Ok(file) = Arc::into_inner(self.description).map(RwLock::into_inner) {
             file.try_close(token)?;
         }
 

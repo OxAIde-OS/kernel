@@ -1037,7 +1037,7 @@ impl UserInner {
                         } else {
                             to_close = fds
                                 .into_iter()
-                                .filter_map(|f| Arc::try_unwrap(f).ok())
+                                .filter_map(Arc::into_inner)
                                 .map(RwLock::into_inner)
                                 .collect();
                         }
