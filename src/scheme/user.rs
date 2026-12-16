@@ -223,12 +223,16 @@ pub fn debug_dump(token: &mut CleanLockToken) {
             continue;
         };
         let (mut waiting, mut responded, mut canceling) = (0, 0, 0);
-        for (_, s) in states.iter() {
+        let mut who: Vec<(usize, bool, Weak<ContextLock>)> = Vec::new();
+        for (tag, s) in states.iter() {
             match s {
-                State::Waiting { canceling: c, .. } => {
+                State::Waiting { canceling: c, context, .. } => {
                     waiting += 1;
                     if *c {
                         canceling += 1;
+                    }
+                    if who.len() < 16 {
+                        who.push((tag, *c, context.clone()));
                     }
                 }
                 State::Responded(_) => responded += 1,
@@ -236,6 +240,12 @@ pub fn debug_dump(token: &mut CleanLockToken) {
             }
         }
         drop(states);
+        for (tag, c, ctx) in who {
+            let info = ctx.upgrade().and_then(|c| {
+                c.try_read(token.token()).map(|g| (g.debug_id, g.pid, g.name.as_str().chars().take(20).collect::<alloc::string::String>(), g.status_reason, g.running))
+            });
+            println!("    scheme {} waiting tag {} canceling {} caller {:?}", u.scheme_id.get(), tag, c, info);
+        }
         if waiting == 0 && responded == 0 && todo.unwrap_or(0) == 0 {
             continue;
         }
