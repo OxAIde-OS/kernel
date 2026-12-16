@@ -330,6 +330,24 @@ fn schedule(
             let split_key = (schedule_time.saturating_add(1), WeakContextRef(Weak::new()));
 
             timers.extend(run_queue.timers.extract_if(..split_key, |_| true));
+
+            // A timer is registered whenever a context blocks with a deadline (futex/poll/nanosleep timeout) and
+            // is only removed when the deadline passes. A context woken early leaves a stale entry (and its 512 B
+            // BTreeSet node) behind: redoxfs' 1.5 s futex waits and app launchers piled up tens of thousands.
+            // Drop entries whose context is gone or no longer waits for that deadline, once the set has grown.
+            // (old-tracker#36)
+            if run_queue.timers.len() > run_queue.timers_prune_at {
+                run_queue.timers.retain(|(wake, context_ref)| {
+                    let Some(context_lock) = context_ref.upgrade() else {
+                        return false;
+                    };
+                    match context_lock.try_read(token.token()) {
+                        Some(guard) => guard.status.is_soft_blocked() && guard.wake == Some(*wake),
+                        None => true,
+                    }
+                });
+                run_queue.timers_prune_at = (run_queue.timers.len() * 2).max(256);
+            }
         }
 
         timers.retain(|(wake, context_ref)| {
