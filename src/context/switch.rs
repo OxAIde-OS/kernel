@@ -114,6 +114,7 @@ struct SwitchResultInner {
 ///
 /// The function also calls the signal handler after switching contexts.
 pub fn tick(token: &mut CleanLockToken) {
+    crate::context::lostwake::tick(token);
     let ticks_cell = &PercpuBlock::current().switch_internals.pit_ticks;
 
     let new_ticks = ticks_cell.get() + 1;
@@ -195,49 +196,79 @@ fn switch_inner(
     schedule_time: u128,
     token: &mut CleanLockToken,
 ) -> SwitchResult {
-    if try_direct_switch_back(percpu, schedule_time, token) {
+    // Bounded: see the AllContextsIdle arm.
+    let mut retries = 0;
+    loop {
+        if try_direct_switch_back(percpu, schedule_time, token) {
+            return SwitchResult::Switched;
+        }
+
+        let (prev_sched_guard, next_sched_guard, next_addrsp_guard, schedule_time) =
+            match schedule(percpu, schedule_time, token) {
+                ScheduleResult::Picked {
+                    prev_sched_context,
+                    next_sched_context,
+                    next_address_space,
+                    schedule_time,
+                } => (
+                    prev_sched_context,
+                    next_sched_context,
+                    next_address_space,
+                    schedule_time,
+                ),
+                // didn't change sched context, so will not change current context
+                ScheduleResult::AlreadyCurrent => return SwitchResult::Switched,
+                ScheduleResult::AllContextsIdle => {
+                    // schedule() "keeps running" the sched context when it is runnable and
+                    // nothing better exists. After a direct switch the current context is
+                    // not the sched context: if the sched context was woken after
+                    // try_direct_switch_back saw it blocked (by another thread of the scheme
+                    // handler answering the request, e.g. redoxfs' worker), returning here
+                    // resumes the *current*, blocked context. Its wait then returns with the
+                    // context still marked Blocked (spurious wake, EINTR), and the next
+                    // timeslice switch-out leaves it unscheduled forever. Go back instead.
+                    let split = {
+                        let cur = percpu.switch_internals.current_ctxt.borrow();
+                        let sched = percpu.switch_internals.sched_ctxt.borrow();
+                        match (cur.as_ref(), sched.as_ref()) {
+                            (Some(c), Some(s)) if !Arc::ptr_eq(c, s) => {
+                                // Only worth retrying if it was woken (a busy lock counts).
+                                s.try_read(token.token())
+                                    .is_none_or(|g| g.status.is_runnable())
+                            }
+                            _ => false,
+                        }
+                    };
+                    if split && retries < 16 {
+                        retries += 1;
+                        percpu.maybe_handle_tlb_shootdown();
+                        continue;
+                    }
+
+                    percpu.stats.set_state(cpu_stats::CpuState::Idle);
+
+                    return SwitchResult::AllContextsIdle;
+                }
+            };
+
+        let was_idle = Arc::ptr_eq(
+            ArcContextLockWriteGuard::rwlock(&prev_sched_guard),
+            percpu.switch_internals.idle_ctxt.borrow().as_ref().unwrap(),
+        );
+
+        unsafe {
+            switch_to(
+                percpu,
+                prev_sched_guard,
+                next_sched_guard,
+                next_addrsp_guard,
+                schedule_time,
+                was_idle,
+            );
+        }
+
         return SwitchResult::Switched;
     }
-
-    let (prev_sched_guard, next_sched_guard, next_addrsp_guard, schedule_time) =
-        match schedule(percpu, schedule_time, token) {
-            ScheduleResult::Picked {
-                prev_sched_context,
-                next_sched_context,
-                next_address_space,
-                schedule_time,
-            } => (
-                prev_sched_context,
-                next_sched_context,
-                next_address_space,
-                schedule_time,
-            ),
-            // didn't change sched context, so will not change current context
-            ScheduleResult::AlreadyCurrent => return SwitchResult::Switched,
-            ScheduleResult::AllContextsIdle => {
-                percpu.stats.set_state(cpu_stats::CpuState::Idle);
-
-                return SwitchResult::AllContextsIdle;
-            }
-        };
-
-    let was_idle = Arc::ptr_eq(
-        ArcContextLockWriteGuard::rwlock(&prev_sched_guard),
-        percpu.switch_internals.idle_ctxt.borrow().as_ref().unwrap(),
-    );
-
-    unsafe {
-        switch_to(
-            percpu,
-            prev_sched_guard,
-            next_sched_guard,
-            next_addrsp_guard,
-            schedule_time,
-            was_idle,
-        );
-    }
-
-    SwitchResult::Switched
 }
 enum ScheduleResult {
     Picked {
@@ -595,6 +626,22 @@ fn select_next_context(
             contexts_data
                 .timers
                 .insert((wake, WeakContextRef(Arc::downgrade(&prev_context_lock))));
+        }
+    }
+
+    // After a direct switch the current context is not the sched context. If it blocks with a
+    // timeout (nanosleep, futex/poll timeout) while the sched context is also blocked, only the
+    // *sched* context's wake-up time was registered above, so the current context never woke up
+    // again: a scheme daemon's thread that a caller direct-switched into and that then sleeps
+    // (tcowd's 1 s main loop: its TCO reload stopped and the machine reset). old-tracker#36
+    if let Some(cur) = cur_context_guard.as_ref() {
+        if !cur.status.is_runnable() {
+            if let Some(wake) = cur.wake {
+                contexts_data.timers.insert((
+                    wake,
+                    WeakContextRef(Arc::downgrade(ArcContextLockWriteGuard::rwlock(cur))),
+                ));
+            }
         }
     }
 
@@ -1145,6 +1192,17 @@ fn try_direct_switch_back_once(
         },
         None => None,
     };
+
+    // The context we leave may be blocked with a timeout (see select_next_context): schedule()
+    // is not running here, so register its wake-up time now.
+    if !prev_guard.status.is_runnable() {
+        if let Some(wake) = prev_guard.wake {
+            percpu.switch_internals.run_queue.lock().timers.insert((
+                wake,
+                WeakContextRef(Arc::downgrade(ArcContextLockWriteGuard::rwlock(&prev_guard))),
+            ));
+        }
+    }
 
     let was_idle = Arc::ptr_eq(
         ArcContextLockWriteGuard::rwlock(&prev_guard),

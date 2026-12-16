@@ -176,6 +176,97 @@ impl ParsedCqe {
 // was possible. The same should also be done for direct-switch-back.
 const DEF_ALLOW_DIRECT_SWITCH: bool = true;
 
+static DEBUG_INNERS: spin::Mutex<Vec<Weak<UserInner>>> = spin::Mutex::new(Vec::new());
+
+/// Responses stored while the caller could NOT be woken (unblock_context returned false: the caller was not
+/// Blocked at that moment). Removed again when the caller claims the response; what stays is a response nobody
+/// picked up, with the caller's state at the time (old-tracker#36: procmgr responded-unclaimed grows).
+static UNWOKEN: spin::Mutex<Vec<(usize, u32, alloc::string::String)>> = spin::Mutex::new(Vec::new());
+static UNWOKEN_N: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+fn unwoken_add(scheme: usize, tag: u32, info: alloc::string::String) {
+    let mut v = UNWOKEN.lock();
+    if v.len() >= 64 {
+        v.remove(0);
+    }
+    v.push((scheme, tag, info));
+    UNWOKEN_N.store(v.len(), core::sync::atomic::Ordering::Relaxed);
+}
+
+fn unwoken_claim(scheme: usize, tag: u32) {
+    if UNWOKEN_N.load(core::sync::atomic::Ordering::Relaxed) == 0 {
+        return;
+    }
+    let mut v = UNWOKEN.lock();
+    v.retain(|e| !(e.0 == scheme && e.1 == tag));
+    UNWOKEN_N.store(v.len(), core::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn register_debug(inner: &Arc<UserInner>) {
+    let mut v = DEBUG_INNERS.lock();
+    v.retain(|w| w.strong_count() > 0);
+    v.push(Arc::downgrade(inner));
+}
+
+/// Lost-wake-up diagnostics (old-tracker#36): per user scheme, the handler, how many requests wait in
+/// its queue unread, and how many callers wait for a response. A caller waiting while the handler idles
+/// shows whether the request is still queued (reader not woken) or was taken and never answered.
+pub fn debug_dump(token: &mut CleanLockToken) {
+    for (scheme, tag, info) in UNWOKEN.lock().iter() {
+        println!("  UNWOKEN response scheme {} tag {}: {}", scheme, tag, info);
+    }
+    let list: Vec<Arc<UserInner>> = DEBUG_INNERS.lock().iter().filter_map(|w| w.upgrade()).collect();
+    for u in list {
+        let todo = u.todo.debug_len(token);
+        let Some(states) = u.states.try_lock(token.token()) else {
+            println!("  scheme {} states locked, todo {:?}", u.scheme_id.get(), todo);
+            continue;
+        };
+        let (mut waiting, mut responded, mut canceling) = (0, 0, 0);
+        let mut who: Vec<(usize, bool, Weak<ContextLock>)> = Vec::new();
+        for (tag, s) in states.iter() {
+            match s {
+                State::Waiting { canceling: c, context, .. } => {
+                    waiting += 1;
+                    if *c {
+                        canceling += 1;
+                    }
+                    if who.len() < 16 {
+                        who.push((tag, *c, context.clone()));
+                    }
+                }
+                State::Responded(_) => responded += 1,
+                _ => {}
+            }
+        }
+        drop(states);
+        for (tag, c, ctx) in who {
+            let info = ctx.upgrade().and_then(|c| {
+                c.try_read(token.token()).map(|g| (g.debug_id, g.pid, g.name.as_str().chars().take(20).collect::<alloc::string::String>(), g.status_reason, g.running))
+            });
+            println!("    scheme {} waiting tag {} canceling {} caller {:?}", u.scheme_id.get(), tag, c, info);
+        }
+        if waiting == 0 && responded == 0 && todo.unwrap_or(0) == 0 {
+            continue;
+        }
+        let handler = u.context.upgrade().and_then(|c| {
+            c.try_read(token.token()).map(|g| {
+                (g.pid, alloc::format!("{}", g.name.as_str().chars().take(30).collect::<alloc::string::String>()), g.status_reason, g.running)
+            })
+        });
+        println!(
+            "  scheme {} handler {:?} todo {:?} waiting {} (canceling {}) responded-unclaimed {} dead {}",
+            u.scheme_id.get(),
+            handler,
+            todo,
+            waiting,
+            canceling,
+            responded,
+            u.dead.load(core::sync::atomic::Ordering::Relaxed)
+        );
+    }
+}
+
 impl UserInner {
     pub fn new(root_id: SchemeId, scheme_id: SchemeId, context: Weak<ContextLock>) -> UserInner {
         UserInner {
@@ -455,6 +546,7 @@ impl UserInner {
 
                         State::Responded(response) => {
                             states.remove(sqe.tag as usize);
+                            unwoken_claim(self.scheme_id.get(), sqe.tag);
                             return Ok(response);
                         }
                     },
@@ -528,10 +620,10 @@ impl UserInner {
                 src: None,
                 dst: None,
             },
-            span: {
-                let (first_page, page_count, _offset) = page_range_containing(base, len);
-                PageSpan::new(first_page, page_count)
-            },
+            // Exactly one page was mapped above, whatever `len` is. Deriving the span from `len`
+            // gave an empty span for an empty buf (e.g. openat with an empty path), so the page
+            // was never unmapped: one leaked pinned grant per call in the scheme's address space.
+            span: PageSpan::new(dst_page, 1),
             addrsp: Some(dst_addr_space),
         })
     }
@@ -1050,7 +1142,17 @@ impl UserInner {
                         match context.upgrade() {
                             Some(context) => {
                                 *o = State::Responded(response);
-                                unblock_context(&context, &mut lock_token.token().downgrade());
+                                if !unblock_context(&context, &mut lock_token.token().downgrade()) {
+                                    let info = match context.try_read(lock_token.token()) {
+                                        Some(g) => alloc::format!(
+                                            "caller ctx {} pid {} '{}' status {:?} reason '{}' running {} cpu {:?} sched {}",
+                                            g.debug_id, g.pid, g.name.as_str().chars().take(24).collect::<alloc::string::String>(),
+                                            g.status, g.status_reason, g.running, g.cpu_id, g.currently_scheduled
+                                        ),
+                                        None => alloc::string::String::from("caller locked"),
+                                    };
+                                    unwoken_add(self.scheme_id.get(), tag, info);
+                                }
                             }
                             _ => {
                                 states.remove(tag as usize);
