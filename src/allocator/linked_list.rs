@@ -98,7 +98,7 @@ unsafe impl GlobalAlloc for Allocator {
 // fork/thread churn the hole list fragments and alloc/dealloc grew from ~100 to 15k-33k cycles
 // (QEMU, 2400 forks), slowing everything that allocates in the kernel. Small blocks are now recycled
 // per size class (never returned to the heap), so the hot churn no longer touches the hole list.
-const NUM_CLASSES: usize = 8; // 16, 32, ... 2048
+const NUM_CLASSES: usize = 11; // 16, 32, ... 16384
 const MAX_CLASS_ALIGN: usize = 64;
 
 struct Head(*mut u8);
