@@ -2,7 +2,7 @@ use crate::memory::{KernelMapper, Page, PageFlags, VirtualAddress};
 use rmm::{Flusher, FrameAllocator, PageFlushAll};
 
 pub use self::linked_list::Allocator;
-mod linked_list;
+pub(crate) mod linked_list;
 
 /// Size of kernel heap
 const KERNEL_HEAP_SIZE: usize = ::rmm::MEGABYTE;

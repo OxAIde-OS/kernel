@@ -36,10 +36,16 @@ pub fn resource(token: &mut CleanLockToken) -> Result<Vec<u8>> {
         futex_subcribers: {futex_subs}\n\
         idling_cpu_count: {idling_cpu}\n\
         pipe_subcribers: {pipe_subs}\n\
+        heap_alloc: {} {}\n\
+        heap_dealloc: {} {}\n\
         timeout_subscribers: {timeout_subs}\n",
         get_cpu_stats(),
         get_irq_stats(),
         get_contexts_count(),
+        crate::allocator::linked_list::ALLOC_CYC.load(core::sync::atomic::Ordering::Relaxed),
+        crate::allocator::linked_list::ALLOC_CNT.load(core::sync::atomic::Ordering::Relaxed),
+        crate::allocator::linked_list::DEALLOC_CYC.load(core::sync::atomic::Ordering::Relaxed),
+        crate::allocator::linked_list::DEALLOC_CNT.load(core::sync::atomic::Ordering::Relaxed),
     );
 
     Ok(res.into_bytes())
