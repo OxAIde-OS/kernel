@@ -96,6 +96,8 @@ pub struct ContextQueueValue {
 pub struct RunContextData {
     queue: BTreeMap<ContextQueueKey, ContextQueueValue>,
     timers: BTreeSet<(u128, WeakContextRef)>, // (wake, context)
+    /// Prune stale timers (contexts woken before their deadline) once `timers` grows past this.
+    timers_prune_at: usize,
     v: u64,
     total_weight: u64,
     min_vtime: u64,
@@ -106,6 +108,7 @@ impl RunContextData {
         Self {
             queue: BTreeMap::new(),
             timers: BTreeSet::new(),
+            timers_prune_at: 256,
             v: 0,
             total_weight: 0,
             min_vtime: 0,
