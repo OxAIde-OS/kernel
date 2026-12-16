@@ -159,7 +159,11 @@ impl KernelScheme for PipeScheme {
             );
             pipe.write_condition.notify(token);
 
+            // If the write end was never created (no dup("write") ever ran), writer_is_alive is
+            // still true forever; nobody can create it any more once the reader is gone, so the
+            // entry must go now or it leaks (bash opens /scheme/pipe and only closes it; #36).
             !pipe.writer_is_alive.load(Ordering::SeqCst)
+                || !pipe.has_run_dup.load(Ordering::SeqCst)
         };
 
         if can_remove {
