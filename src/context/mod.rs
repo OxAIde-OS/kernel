@@ -114,6 +114,11 @@ impl RunContextData {
             min_vtime: 0,
         }
     }
+    #[cfg(feature = "ctx_leak")]
+    pub fn timers_len(&self) -> usize {
+        self.timers.len()
+    }
+
     #[cfg(feature = "wake_diag")]
     pub fn diag_timers(&self) -> alloc::vec::Vec<(u128, WeakContextRef)> {
         self.timers.iter().cloned().collect()
@@ -540,8 +545,13 @@ pub fn ctx_leak_report(token: &mut CleanLockToken) -> alloc::string::String {
     }
     out += &format!("descleak_total: {}\n", dn);
     out += &dout;
+    let mut timers_total = 0usize;
+    for percpu in crate::percpu::all_percpu_blocks() {
+        timers_total += percpu.switch_internals.run_queue.lock().timers_len();
+    }
     format!(
-        "ctxleak_total: {}\nfdtbl_live: {}\nfiledesc_live: {}\n",
+        "timers_len: {}\nctxleak_total: {}\nfdtbl_live: {}\nfiledesc_live: {}\n",
+        timers_total,
         n,
         context::FDTBL_LIVE.load(core::sync::atomic::Ordering::Relaxed),
         file::FD_LIVE.load(core::sync::atomic::Ordering::Relaxed)
