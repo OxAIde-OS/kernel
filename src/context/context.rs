@@ -657,7 +657,8 @@ impl core::fmt::Debug for Kstack {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
+#[cfg_attr(not(feature = "ctx_leak"), derive(Default))]
 pub struct FdTbl {
     pub lower_fdtbl: RadixFdTbl,
     pub upper_fdtbl: RadixFdTbl,
@@ -666,8 +667,26 @@ pub struct FdTbl {
 
 pub type LockedFdTbl = RwLock<L5, FdTbl>;
 
+/// ctx_leak: live FdTbl objects (created by new(), dropped by Drop; clones are not counted on creation).
+#[cfg(feature = "ctx_leak")]
+pub static FDTBL_LIVE: core::sync::atomic::AtomicIsize = core::sync::atomic::AtomicIsize::new(0);
+#[cfg(feature = "ctx_leak")]
+impl Default for FdTbl {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+#[cfg(feature = "ctx_leak")]
+impl Drop for FdTbl {
+    fn drop(&mut self) {
+        FDTBL_LIVE.fetch_sub(1, core::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 impl FdTbl {
     pub fn new() -> Self {
+        #[cfg(feature = "ctx_leak")]
+        FDTBL_LIVE.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         Self {
             lower_fdtbl: RadixFdTbl::new(),
             upper_fdtbl: RadixFdTbl::new(),
@@ -676,6 +695,8 @@ impl FdTbl {
     }
 
     pub fn try_clone(&self) -> Result<Self> {
+        #[cfg(feature = "ctx_leak")]
+        FDTBL_LIVE.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         Ok(Self {
             lower_fdtbl: self.lower_fdtbl.try_clone()?,
             upper_fdtbl: self.upper_fdtbl.try_clone()?,

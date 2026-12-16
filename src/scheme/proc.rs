@@ -202,6 +202,31 @@ fn drop_exit_status_fd(fd: Option<usize>, id: usize, token: &mut CleanLockToken)
     }
 }
 
+/// ctx_leak diagnostic: kind of the proc-scheme handle with this id, if it still exists.
+#[cfg(feature = "ctx_leak")]
+pub fn handle_kind(id: usize, token: &mut CleanLockToken) -> &'static str {
+    let g = HANDLES.read(token.token());
+    match g.get(&id).map(|h| &h.kind) {
+        None => "none",
+        Some(ContextHandle::Authority) => "Authority",
+        Some(ContextHandle::Attr) => "Attr",
+        Some(ContextHandle::Status { .. }) => "Status",
+        Some(ContextHandle::Regs(_)) => "Regs",
+        Some(ContextHandle::Sighandler) => "Sighandler",
+        Some(ContextHandle::Start) => "Start",
+        Some(ContextHandle::NewFiletable { .. }) => "NewFiletable",
+        Some(ContextHandle::Filetable { .. }) => "Filetable",
+        Some(ContextHandle::AddrSpace { .. }) => "AddrSpace",
+        Some(ContextHandle::CurrentAddrSpace) => "CurrentAddrSpace",
+        Some(ContextHandle::AwaitingAddrSpaceChange { .. }) => "AwaitingAddrSpaceChange",
+        Some(ContextHandle::CurrentFiletable) => "CurrentFiletable",
+        Some(ContextHandle::AwaitingFiletableChange { .. }) => "AwaitingFiletableChange",
+        Some(ContextHandle::OpenViaDup) => "OpenViaDup",
+        Some(ContextHandle::SchedAffinity) => "SchedAffinity",
+        Some(ContextHandle::MmapMinAddr(_)) => "MmapMinAddr",
+    }
+}
+
 /// ctx_leak diagnostic: the proc-scheme handles that hold a strong reference to `ctx`, as `kind#id` strings.
 #[cfg(feature = "ctx_leak")]
 pub fn ctx_handles(ctx: &Arc<ContextLock>, token: &mut CleanLockToken) -> alloc::string::String {
@@ -1401,7 +1426,16 @@ impl ContextHandle {
                             // heap leaked per exited thread).
                             HANDLES.write(token.token()).remove(&id);
                             drop_exit_status_fd(status_fd, id, token);
-                            crate::syscall::exit_this_context(None, token);
+                            // Do not diverge here: the syscall frames above us hold clones (the status
+                            // description, ...) that would never be dropped, one leaked FileDescription per
+                            // exited thread. Mark the context as killed and return; syscall() exits it as soon as
+                            // `inner` (and everything it owns) is gone.
+                            context::current().write(token.token()).being_sigkilled = true;
+                            crate::percpu::PercpuBlock::current()
+                                .switch_internals
+                                .being_sigkilled
+                                .set(true);
+                            return Ok(size_of::<usize>());
                         } else {
                             let cpu_id = {
                                 let mut ctxt = context.write(token.token());
@@ -1493,7 +1527,16 @@ impl ContextHandle {
                             // heap leaked per exited thread).
                             HANDLES.write(token.token()).remove(&id);
                             drop_exit_status_fd(status_fd, id, token);
-                            crate::syscall::exit_this_context(None, token);
+                            // Do not diverge here: the syscall frames above us hold clones (the status
+                            // description, ...) that would never be dropped, one leaked FileDescription per
+                            // exited thread. Mark the context as killed and return; syscall() exits it as soon as
+                            // `inner` (and everything it owns) is gone.
+                            context::current().write(token.token()).being_sigkilled = true;
+                            crate::percpu::PercpuBlock::current()
+                                .switch_internals
+                                .being_sigkilled
+                                .set(true);
+                            return Ok(size_of::<usize>());
                         } else {
                             Err(Error::new(EPERM))
                         }

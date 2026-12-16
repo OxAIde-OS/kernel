@@ -450,5 +450,43 @@ pub fn ctx_leak_report(token: &mut CleanLockToken) -> alloc::string::String {
             );
         }
     }
-    format!("ctxleak_total: {}\n", n) + &out
+    // descriptions that are alive but in no context's fd table
+    let mut in_tables: alloc::collections::BTreeSet<usize> = alloc::collections::BTreeSet::new();
+    let ctxs: Vec<Arc<ContextLock>> = contexts(token.token().downgrade()).iter().map(|c| Arc::clone(&c.0)).collect();
+    for c in ctxs.iter() {
+        let mut g = c.read(token.token());
+        let (ctx, mut tok) = g.token_split();
+        let files = ctx.files.read(tok.token());
+        for (_, f) in files.enumerate_fds() {
+            in_tables.insert(Arc::as_ptr(&f.description) as usize);
+        }
+    }
+    let descs: Vec<_> = {
+        let mut g = file::ALL_DESCS.lock();
+        g.retain(|w| w.strong_count() > 0);
+        g.iter().filter_map(|w| w.upgrade()).collect()
+    };
+    let mut dn = 0usize;
+    let mut dout = String::new();
+    for d in descs.iter() {
+        if in_tables.contains(&(Arc::as_ptr(d) as usize)) {
+            continue;
+        }
+        dn += 1;
+        if dn <= 10 {
+            let num = d.read(token.token()).number;
+            let hk = crate::scheme::proc::handle_kind(num, token);
+            let g = d.read(token.token());
+            dout += &format!("handle_kind {} ", hk);
+            dout += &format!("descleak: scheme {:?} number {} strong {} flags {:#x}\n", g.scheme_ref.upgrade().map(|s| s.scheme_id().get()).ok(), g.number, Arc::strong_count(d) - 1, g.flags);
+        }
+    }
+    out += &format!("descleak_total: {}\n", dn);
+    out += &dout;
+    format!(
+        "ctxleak_total: {}\nfdtbl_live: {}\nfiledesc_live: {}\n",
+        n,
+        context::FDTBL_LIVE.load(core::sync::atomic::Ordering::Relaxed),
+        file::FD_LIVE.load(core::sync::atomic::Ordering::Relaxed)
+    ) + &out
 }
