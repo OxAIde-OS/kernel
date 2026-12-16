@@ -528,10 +528,10 @@ impl UserInner {
                 src: None,
                 dst: None,
             },
-            span: {
-                let (first_page, page_count, _offset) = page_range_containing(base, len);
-                PageSpan::new(first_page, page_count)
-            },
+            // Exactly one page was mapped above, whatever `len` is. Deriving the span from `len`
+            // gave an empty span for an empty buf (e.g. openat with an empty path), so the page
+            // was never unmapped: one leaked pinned grant per call in the scheme's address space.
+            span: PageSpan::new(dst_page, 1),
             addrsp: Some(dst_addr_space),
         })
     }
