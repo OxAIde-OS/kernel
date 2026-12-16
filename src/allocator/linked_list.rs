@@ -40,12 +40,16 @@ impl Allocator {
     }
 }
 
-unsafe impl GlobalAlloc for Allocator {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+// The real alloc/dealloc/realloc work lives in functions that do not take `&self` (Allocator is a ZST).
+// rustc 1.98/LLVM 21 ThinLTO dead-argument elimination turned the `&self` of GlobalAlloc::realloc's inner
+// alloc/dealloc calls into poison and then deleted the null-check/memcpy/dealloc path as UB (Vec shrink ->
+// raw_vec::handle_error at boot), so realloc is overridden below and never goes through the default impl.
+unsafe fn alloc_raw(layout: Layout) -> *mut u8 {
+    unsafe {
         let t0 = tsc();
         let cls = class_of(&layout);
         let r = match cls {
-            Some(i) => unsafe { self.class_alloc(i) },
+            Some(i) => unsafe { Allocator::class_alloc(i) },
             None => {
                 let b = if layout.align() > MAX_CLASS_ALIGN {
                     23
@@ -53,7 +57,7 @@ unsafe impl GlobalAlloc for Allocator {
                     (layout.size().max(1).next_power_of_two().trailing_zeros() as usize).min(22)
                 };
                 FALL_SIZES[b].fetch_add(1, Ordering::Relaxed);
-                unsafe { self.alloc_inner(layout) }
+                unsafe { Allocator::alloc_inner(layout) }
             }
         };
         if !r.is_null() {
@@ -74,8 +78,10 @@ unsafe impl GlobalAlloc for Allocator {
         ALLOC_CNT.fetch_add(1, Ordering::Relaxed);
         r
     }
+}
 
-    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+    unsafe fn dealloc_raw(ptr: *mut u8, layout: Layout) {
+    unsafe {
         let t0 = tsc();
         let cls_d = class_of(&layout);
         if cls_d == Some(2) {
@@ -87,7 +93,7 @@ unsafe impl GlobalAlloc for Allocator {
                 unsafe { *(ptr as *mut *mut u8) = h.0 };
                 h.0 = ptr;
             }
-            None => unsafe { self.dealloc_inner(ptr, layout) },
+            None => unsafe { Allocator::dealloc_inner(ptr, layout) },
         }
         LIVE[cls_d.unwrap_or(11)].fetch_sub(1, Ordering::Relaxed);
         let dt = tsc().wrapping_sub(t0);
@@ -100,6 +106,33 @@ unsafe impl GlobalAlloc for Allocator {
         }
         DEALLOC_CYC.fetch_add(dt, Ordering::Relaxed);
         DEALLOC_CNT.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+unsafe impl GlobalAlloc for Allocator {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        unsafe { alloc_raw(layout) }
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        unsafe { dealloc_raw(ptr, layout) }
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        unsafe {
+            let new_layout = Layout::from_size_align_unchecked(new_size, layout.align());
+            let (oc, nc) = (class_of(&layout), class_of(&new_layout));
+            if oc.is_some() && oc == nc {
+                // Same size class: the block already is large enough.
+                return ptr;
+            }
+            let new_ptr = alloc_raw(new_layout);
+            if !new_ptr.is_null() {
+                core::ptr::copy_nonoverlapping(ptr, new_ptr, core::cmp::min(layout.size(), new_size));
+                dealloc_raw(ptr, layout);
+            }
+            new_ptr
+        }
     }
 }
 
@@ -130,7 +163,7 @@ fn class_of(layout: &Layout) -> Option<usize> {
 }
 
 impl Allocator {
-    unsafe fn class_alloc(&self, i: usize) -> *mut u8 {
+    unsafe fn class_alloc(i: usize) -> *mut u8 {
         let csz = 16usize << i;
         loop {
             {
@@ -146,7 +179,7 @@ impl Allocator {
             let chunk = unsafe {
                 Layout::from_size_align_unchecked(csz * n, core::cmp::min(csz, MAX_CLASS_ALIGN))
             };
-            let base = unsafe { self.alloc_inner(chunk) };
+            let base = unsafe { Allocator::alloc_inner(chunk) };
             if base.is_null() {
                 return base;
             }
@@ -159,7 +192,7 @@ impl Allocator {
         }
     }
 
-    unsafe fn alloc_inner(&self, layout: Layout) -> *mut u8 {
+    unsafe fn alloc_inner(layout: Layout) -> *mut u8 {
         unsafe {
             while let Some(ref mut heap) = *HEAP.lock() {
                 match heap.allocate_first_fit(layout) {
@@ -179,7 +212,7 @@ impl Allocator {
         }
     }
 
-    unsafe fn dealloc_inner(&self, ptr: *mut u8, layout: Layout) {
+    unsafe fn dealloc_inner(ptr: *mut u8, layout: Layout) {
         unsafe {
             HEAP.lock()
                 .as_mut()
