@@ -14,6 +14,13 @@ use crate::{
 
 /// Register block of the PL011 to poll (0 = none).
 static POLL_BASE: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+/// Register block of an 8-bit NS16550 console for lock-free raw_print (0 = none).
+static RAW_NS16550_U8_BASE: core::sync::atomic::AtomicUsize =
+    core::sync::atomic::AtomicUsize::new(0);
+
+pub(crate) fn set_raw_ns16550_u8(virt: usize) {
+    RAW_NS16550_U8_BASE.store(virt, core::sync::atomic::Ordering::Release);
+}
 
 /// Called from the BSP timer tick: drain the UART RX FIFO if there is no RX interrupt.
 /// Lock-free, so a CPU printing to the console cannot make the poll skip a tick.
@@ -88,37 +95,68 @@ pub unsafe fn init_acpi(irq: u32) {
     }
 }
 
-/// Lock-free console output for stall diagnostics: writes straight to the polled PL011 (no locks, so it works when
+/// Lock-free console output for stall diagnostics: writes straight to the polled PL011 or NS16550 (no locks, so it works when
 /// another CPU holds the log or console lock). Output may interleave with other CPUs' text.
 pub fn raw_print(args: core::fmt::Arguments<'_>) {
     use core::fmt::Write;
-    struct Raw(usize);
+    struct Raw {
+        base: usize,
+        is_16550_u8: bool,
+    }
     impl Write for Raw {
         fn write_str(&mut self, s: &str) -> core::fmt::Result {
             for b in s.bytes() {
                 if b == b'\n' {
-                    unsafe { Self::put(self.0, b'\r') };
+                    unsafe { self.put(b'\r') };
                 }
-                unsafe { Self::put(self.0, b) };
+                unsafe { self.put(b) };
             }
             Ok(())
         }
     }
     impl Raw {
-        unsafe fn put(base: usize, b: u8) {
+        unsafe fn put(&self, b: u8) {
             let mut spins = 0u32;
-            while unsafe { core::ptr::read_volatile((base + 0x18) as *const u32) } & (1 << 5) != 0 {
-                spins += 1;
-                if spins > 1_000_000 {
-                    return;
+            if self.is_16550_u8 {
+                while unsafe { core::ptr::read_volatile((self.base + 5) as *const u8) } & (1 << 5)
+                    == 0
+                {
+                    spins += 1;
+                    if spins > 1_000_000 {
+                        return;
+                    }
                 }
+                unsafe { core::ptr::write_volatile(self.base as *mut u8, b) };
+            } else {
+                while unsafe { core::ptr::read_volatile((self.base + 0x18) as *const u32) }
+                    & (1 << 5)
+                    != 0
+                {
+                    spins += 1;
+                    if spins > 1_000_000 {
+                        return;
+                    }
+                }
+                unsafe { core::ptr::write_volatile(self.base as *mut u32, b as u32) };
             }
-            unsafe { core::ptr::write_volatile(base as *mut u32, b as u32) };
         }
+    }
+    let ns_base = RAW_NS16550_U8_BASE.load(core::sync::atomic::Ordering::Relaxed);
+    if ns_base != 0 {
+        let _ = Raw {
+            base: ns_base,
+            is_16550_u8: true,
+        }
+        .write_fmt(args);
+        return;
     }
     let base = POLL_BASE.load(core::sync::atomic::Ordering::Relaxed);
     if base != 0 {
-        let _ = Raw(base).write_fmt(args);
+        let _ = Raw {
+            base,
+            is_16550_u8: false,
+        }
+        .write_fmt(args);
     }
 }
 

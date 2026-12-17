@@ -4,7 +4,7 @@ use syscall::MmioPtr;
 
 use crate::{
     devices::{serial::SerialKind, uart_16550, uart_cadence, uart_meson, uart_pl011},
-    dtb::{diag_uart_params, diag_uart_range, Fdt, FdtNode},
+    dtb::{diag_uart_node, diag_uart_params, diag_uart_range, Fdt, FdtNode},
     memory::{RmmA, RmmArch},
 };
 
@@ -69,14 +69,33 @@ pub unsafe fn init_early(dtb: &Fdt<'_>) {
 
         if let Some((phys, size, skip_init, cts, compatible)) = diag_uart_range(dtb) {
             let virt = RmmA::phys_to_virt(phys).data();
+            let reg_io_width = diag_uart_node(dtb)
+                .and_then(|node| node.raw_property("reg-io-width"))
+                .and_then(|prop| prop.as_value::<u32>().ok());
             let serial_opt = if compatible.compatible_with("arm,pl011") {
                 let mut serial_port = uart_pl011::SerialPort::new(virt, cts);
                 if !skip_init {
                     serial_port.init(false);
                 }
                 Some(SerialKind::Pl011(serial_port))
+            } else if compatible.compatible_with("fsl,ns16550") {
+                if reg_io_width == Some(4) {
+                    let mut serial_port = uart_16550::SerialPort::<MmioPtr<u32>>::new(virt);
+                    if !skip_init {
+                        serial_port.init_preserve_baud();
+                    }
+                    Some(SerialKind::Ns16550u32(serial_port))
+                } else {
+                    let mut serial_port = uart_16550::SerialPort::<MmioPtr<u8>>::new(virt);
+                    if !skip_init {
+                        serial_port.init_preserve_baud();
+                    }
+                    #[cfg(target_arch = "aarch64")]
+                    crate::arch::aarch64::device::serial::set_raw_ns16550_u8(virt);
+                    Some(SerialKind::Ns16550u8(serial_port))
+                }
             } else if compatible.compatible_with("ns16550a") {
-                if cfg!(target_arch = "riscv64") {
+                if cfg!(target_arch = "riscv64") || reg_io_width == Some(1) {
                     //TODO: get actual register size from device tree
                     let mut serial_port = uart_16550::SerialPort::<MmioPtr<u8>>::new(virt);
                     if !skip_init {

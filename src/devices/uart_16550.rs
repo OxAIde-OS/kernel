@@ -138,6 +138,28 @@ where
         Ok(())
     }
 
+    /// Configure 8N1, FIFOs, and modem control without modifying the firmware-set baud divisor.
+    pub fn init_preserve_baud(&mut self) {
+        unsafe {
+            // Let any in-flight firmware/bootloader TX byte finish shifting out before resetting FIFOs.
+            for _ in 0..100_000 {
+                if self.line_sts().contains(LineStsFlags::OUTPUT_EMPTY) {
+                    break;
+                }
+            }
+            self.int_en.write(0x00.into());
+            self.line_ctrl.write(0x03.into());
+            self.fifo_ctrl.write(0xC7.into());
+            self.modem_ctrl.write(0x0F.into());
+        }
+    }
+
+    pub fn enable_irq(&mut self) {
+        unsafe {
+            self.int_en.write(0x01.into());
+        }
+    }
+
     fn line_sts(&self) -> LineStsFlags {
         LineStsFlags::from_bits_truncate(
             (self.line_sts.read() & 0xFF.into()).try_into().unwrap_or(0),

@@ -645,31 +645,52 @@ fn raw_u32(node: &FdtNode, name: &str) -> Option<u32> {
     Some(u32::from_be_bytes(bytes))
 }
 
+#[cfg(dtb)]
+fn find_interrupt_parent_rec(
+    fdt: &Fdt,
+    cur: &FdtNode,
+    target: &FdtNode,
+    inherited: Option<(PHandle, usize)>,
+) -> Option<(PHandle, usize)> {
+    let own_parent = raw_u32(cur, "interrupt-parent").and_then(|phandle| {
+        let parent = fdt.root().resolve_phandle(PHandle::new(phandle))?;
+        let cells = raw_u32(&parent, "#interrupt-cells")? as usize;
+        Some((PHandle::new(phandle), cells))
+    });
+    if cur.id() == target.id() {
+        return own_parent.or(inherited);
+    }
+
+    // Children inherit this node's explicit `interrupt-parent`, or this node
+    // itself if it is an interrupt controller, else what came from above.
+    let child_inherited = own_parent
+        .or_else(|| {
+            cur.raw_property("interrupt-controller")?;
+            let phandle = PHandle::new(raw_u32(cur, "phandle")?);
+            let cells = raw_u32(cur, "#interrupt-cells")? as usize;
+            Some((phandle, cells))
+        })
+        .or(inherited);
+
+    for child in cur.children() {
+        if let Some(found) = find_interrupt_parent_rec(fdt, &child, target, child_inherited) {
+            return Some(found);
+        }
+    }
+    None
+}
+
 /// A node's interrupt parent (phandle and `#interrupt-cells`), found the way
 /// the devicetree spec says: the node's own `interrupt-parent`, else the
-/// first ancestor that is an interrupt controller or names an
-/// `interrupt-parent`. (The fdt crate only looks at the direct parent, so a
-/// node such as QEMU virt's `/timer`, whose interrupt parent is inherited
-/// from `/`, made its `Interrupts` parser panic with MissingRequiredProperty.)
+/// nearest ancestor that is an interrupt controller or names an
+/// `interrupt-parent`. (The fdt crate's `Node::parent()` only keeps one
+/// parent level, so nodes nested deeper than one level below `/` such as
+/// `/soc/serial@...` lose inherited root `interrupt-parent`.)
 #[cfg(dtb)]
 pub(crate) fn interrupt_parent_info(node: &FdtNode) -> Option<(PHandle, usize)> {
     let fdt = global_dtb()?.ok()?;
-    let mut cur = node.clone();
-    let mut first = true;
-    loop {
-        if !first && cur.raw_property("interrupt-controller").is_some() {
-            let phandle = raw_u32(&cur, "phandle")?;
-            let cells = raw_u32(&cur, "#interrupt-cells")?;
-            return Some((PHandle::new(phandle), cells as usize));
-        }
-        if let Some(phandle) = raw_u32(&cur, "interrupt-parent") {
-            let parent = fdt.root().resolve_phandle(PHandle::new(phandle))?;
-            let bytes: [u8; 4] = parent.raw_property("#interrupt-cells")?.value.try_into().ok()?;
-            return Some((PHandle::new(phandle), u32::from_be_bytes(bytes) as usize));
-        }
-        first = false;
-        cur = cur.parent()?;
-    }
+    let root = fdt.find_node("/")?;
+    find_interrupt_parent_rec(&fdt, &root, node, None)
 }
 
 /// The `idx`th entry of a node's plain `interrupts` property, decoded with
