@@ -329,6 +329,7 @@ fn schedule(
         // These timers coukd have expired
         let mut timers = percpu.switch_internals.tmp_timers.borrow_mut();
         timers.clear();
+        let mut prune = None;
         {
             let mut run_queue = percpu.switch_internals.run_queue.lock();
             let split_key = (schedule_time.saturating_add(1), WeakContextRef(Weak::new()));
@@ -341,17 +342,28 @@ fn schedule(
             // Drop entries whose context is gone or no longer waits for that deadline, once the set has grown.
             // (old-tracker#36)
             if run_queue.timers.len() > run_queue.timers_prune_at {
-                run_queue.timers.retain(|(wake, context_ref)| {
-                    let Some(context_lock) = context_ref.upgrade() else {
-                        return false;
-                    };
-                    match context_lock.try_read(token.token()) {
-                        Some(guard) => guard.status.is_soft_blocked() && guard.wake == Some(*wake),
-                        None => true,
-                    }
-                });
-                run_queue.timers_prune_at = (run_queue.timers.len() * 2).max(256);
+                prune = Some(core::mem::take(&mut run_queue.timers));
             }
+        }
+
+        // The pruning runs without the run queue lock: upgrading a stale entry can make us the last holder of a
+        // context that is being torn down, and dropping it closes its files, which takes scheme locks and wakes
+        // other contexts (that deadlocked with the lock held).
+        if let Some(mut set) = prune {
+            set.retain(|(wake, context_ref)| {
+                let Some(context_lock) = context_ref.upgrade() else {
+                    return false;
+                };
+                match context_lock.try_read(token.token()) {
+                    Some(guard) => guard.status.is_soft_blocked() && guard.wake == Some(*wake),
+                    None => true,
+                }
+            });
+            let mut run_queue = percpu.switch_internals.run_queue.lock();
+            run_queue.timers_prune_at = (set.len() * 2).max(256);
+            // timers armed on this queue meanwhile are in run_queue.timers
+            set.append(&mut run_queue.timers);
+            run_queue.timers = set;
         }
 
         timers.retain(|(wake, context_ref)| {
