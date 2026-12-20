@@ -148,7 +148,7 @@ mod imp {
         let mut n = 0;
         let mut bp = rbp;
         while n < FRAMES {
-            if bp < 0xffff_8000_0000_0000 || bp & 7 != 0 || bp < rsp || bp > rsp + 0x20000 {
+            if bp < 0xffff_8000_0000_0000 || bp & 7 != 0 || bp < rsp || bp > rsp + 0x4000 {
                 break;
             }
             let ret = unsafe { core::ptr::read_volatile((bp + 8) as *const usize) };
