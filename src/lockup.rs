@@ -202,6 +202,11 @@ mod imp {
         }
     }
     const CMOS_BASE: u8 = 0x50; // 8 bytes: 2 magic + 5 phys address (>>12, 40 bits) + checksum
+    // Compact record of the report in CMOS 0x40..0x4f + 0x58..0x7f (the 0x50..0x57 pointer is above): the RAM page
+    // may not survive the firmware, the battery-backed CMOS does. Layout from 0x58: magic 'C','K', reporter cpu,
+    // stalled/waiting cpu (0xff = lock wait), then 4 cpus x (rip, 2 frames) as low 32 bits (kernel text is
+    // 0xffffffff8xxxxxxx), then the waited lock address (low 32 bits), checksum at 0x7f.
+    const CMOS_COMPACT: u8 = 0x58;
 
     fn page_virt() -> Option<*mut u8> {
         let p = PAGE_PHYS.load(Ordering::Relaxed);
@@ -276,6 +281,30 @@ mod imp {
         let _ = writeln!(w, "(addr2line against the kernel.sym of this build)");
         let (buf, len) = unsafe { (&(*BUF.0.get()).0, (*BUF.0.get()).1) };
 
+        // (a0) compact record in CMOS
+        {
+            let mut rec = [0u8; 0x27]; // 0x58..0x7e
+            rec[0] = 0x43;
+            rec[1] = 0x4b;
+            rec[2] = me as u8;
+            rec[3] = 0xff;
+            let mut o = 4;
+            for c in 0..4.min(cpus) {
+                let sl = unsafe { (*SLOTS.0.get())[c] };
+                let words = [sl.rip as u32, sl.frames[0] as u32, sl.frames[1] as u32];
+                for w in words {
+                    rec[o..o + 4].copy_from_slice(&w.to_le_bytes());
+                    o += 4;
+                }
+            }
+            let lockaddr = W_ADDR[me].load(Ordering::Relaxed) as u32;
+            rec[o..o + 4].copy_from_slice(&lockaddr.to_le_bytes());
+            let csum = rec.iter().fold(0x5au8, |a, b| a ^ b);
+            for (i, b) in rec.iter().enumerate() {
+                cmos_write(CMOS_COMPACT + i as u8, *b);
+            }
+            cmos_write(0x7f, csum);
+        }
         // (a) RAM page + CMOS pointer, before anything that may block
         if let Some(v) = page_virt() {
             unsafe {
@@ -319,6 +348,31 @@ mod imp {
             *x = cmos_read(CMOS_BASE + i as u8);
         }
         println!("lockup: cmos {:02x?}", b);
+        {
+            let mut rec = [0u8; 0x27];
+            for (i, x) in rec.iter_mut().enumerate() {
+                *x = cmos_read(CMOS_COMPACT + i as u8);
+            }
+            let csum = rec.iter().fold(0x5au8, |a, b| a ^ b);
+            if rec[0] == 0x43 && rec[1] == 0x4b && csum == cmos_read(0x7f) {
+                let mut t = alloc::string::String::new();
+                let _ = write!(t, "previous run LOCKUP (compact record from CMOS): reporter cpu {}\n", rec[2]);
+                let mut o = 4;
+                for c in 0..4 {
+                    let w = |o: usize| u32::from_le_bytes([rec[o], rec[o + 1], rec[o + 2], rec[o + 3]]);
+                    let _ = write!(t, "cpu {c}: rip 0xffffffff{:08x} bt 0xffffffff{:08x} 0xffffffff{:08x}\n", w(o), w(o + 4), w(o + 8));
+                    o += 12;
+                }
+                let lock = u32::from_le_bytes([rec[o], rec[o + 1], rec[o + 2], rec[o + 3]]);
+                let _ = write!(t, "reporter waited for lock {:#x}\n(addresses are the low 32 bits; addr2line against the kernel.sym of that build)\n", lock);
+                print!("{}", t);
+                LAST.lock().extend_from_slice(t.as_bytes());
+                for i in 0..0x27 {
+                    cmos_write(CMOS_COMPACT + i as u8, 0);
+                }
+                cmos_write(0x7f, 0);
+            }
+        }
         if b[0] == 0x4c && b[1] == 0x55 && b[7] == b[..7].iter().fold(0x5au8, |a, x| a ^ x) {
             let mut p = 0usize;
             for i in 0..5 {
@@ -330,7 +384,7 @@ mod imp {
                 let magic = u64::from_le_bytes(core::slice::from_raw_parts(v, 8).try_into().unwrap());
                 let len = u64::from_le_bytes(core::slice::from_raw_parts(v.add(8), 8).try_into().unwrap()) as usize;
                 if magic == MAGIC && len > 0 && len <= 4096 - 16 {
-                    *LAST.lock() = core::slice::from_raw_parts(v.add(16), len).to_vec();
+                    LAST.lock().extend_from_slice(core::slice::from_raw_parts(v.add(16), len));
                     println!("lockup: previous run left a lockup dump ({len} B), see /scheme/sys/lastlockup");
                 }
             }
