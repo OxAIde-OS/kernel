@@ -285,13 +285,11 @@ mod imp {
         {
             let mut rec = [0u8; 0x27]; // 0x58..0x7e
             rec[0] = 0x43;
-            rec[1] = 0x4b;
-            rec[2] = me as u8;
-            rec[3] = 0xff;
-            let mut o = 4;
+            rec[1] = me as u8;
+            let mut o = 2;
             for c in 0..4.min(cpus) {
                 let sl = unsafe { (*SLOTS.0.get())[c] };
-                let words = [sl.rip as u32, sl.frames[0] as u32, sl.frames[1] as u32];
+                let words = [sl.rip as u32, sl.frames[0] as u32];
                 for w in words {
                     rec[o..o + 4].copy_from_slice(&w.to_le_bytes());
                     o += 4;
@@ -354,14 +352,14 @@ mod imp {
                 *x = cmos_read(CMOS_COMPACT + i as u8);
             }
             let csum = rec.iter().fold(0x5au8, |a, b| a ^ b);
-            if rec[0] == 0x43 && rec[1] == 0x4b && csum == cmos_read(0x7f) {
+            if rec[0] == 0x43 && csum == cmos_read(0x7f) {
                 let mut t = alloc::string::String::new();
-                let _ = write!(t, "previous run LOCKUP (compact record from CMOS): reporter cpu {}\n", rec[2]);
-                let mut o = 4;
+                let _ = write!(t, "previous run LOCKUP (compact record from CMOS): reporter cpu {}\n", rec[1]);
+                let mut o = 2;
                 for c in 0..4 {
                     let w = |o: usize| u32::from_le_bytes([rec[o], rec[o + 1], rec[o + 2], rec[o + 3]]);
-                    let _ = write!(t, "cpu {c}: rip 0xffffffff{:08x} bt 0xffffffff{:08x} 0xffffffff{:08x}\n", w(o), w(o + 4), w(o + 8));
-                    o += 12;
+                    let _ = write!(t, "cpu {c}: rip 0xffffffff{:08x} bt 0xffffffff{:08x}\n", w(o), w(o + 4));
+                    o += 8;
                 }
                 let lock = u32::from_le_bytes([rec[o], rec[o + 1], rec[o + 2], rec[o + 3]]);
                 let _ = write!(t, "reporter waited for lock {:#x}\n(addresses are the low 32 bits; addr2line against the kernel.sym of that build)\n", lock);
