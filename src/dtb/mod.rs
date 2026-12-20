@@ -661,16 +661,16 @@ fn find_interrupt_parent_rec(
         return own_parent.or(inherited);
     }
 
-    // Children inherit this node's explicit `interrupt-parent`, or this node
-    // itself if it is an interrupt controller, else what came from above.
-    let child_inherited = own_parent
-        .or_else(|| {
-            cur.raw_property("interrupt-controller")?;
-            let phandle = PHandle::new(raw_u32(cur, "phandle")?);
-            let cells = raw_u32(cur, "#interrupt-cells")? as usize;
-            Some((phandle, cells))
-        })
-        .or(inherited);
+    // Per the DT spec, children inherit this node itself if it is an
+    // interrupt controller (even when it also names its own `interrupt-parent`),
+    // else this node's explicit `interrupt-parent`, else what came from above.
+    let child_inherited = if cur.raw_property("interrupt-controller").is_some() {
+        raw_u32(cur, "phandle")
+            .zip(raw_u32(cur, "#interrupt-cells"))
+            .map(|(phandle, cells)| (PHandle::new(phandle), cells as usize))
+    } else {
+        own_parent.or(inherited)
+    };
 
     for child in cur.children() {
         if let Some(found) = find_interrupt_parent_rec(fdt, &child, target, child_inherited) {
