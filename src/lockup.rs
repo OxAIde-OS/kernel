@@ -295,7 +295,9 @@ mod imp {
                     o += 4;
                 }
             }
-            let lockaddr = W_ADDR[me].load(Ordering::Relaxed) as u32;
+            // only a wait that was still going on (last spin_tick < 2 s ago) names the lock
+            let fresh = tsc().saturating_sub(W_LAST[me].load(Ordering::Relaxed)) / TSC_PER_MS.load(Ordering::Relaxed).max(1) < 2000;
+            let lockaddr = if fresh { W_ADDR[me].load(Ordering::Relaxed) as u32 } else { 0 };
             rec[o..o + 4].copy_from_slice(&lockaddr.to_le_bytes());
             let csum = rec.iter().fold(0x5au8, |a, b| a ^ b);
             for (i, b) in rec.iter().enumerate() {
