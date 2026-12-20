@@ -51,6 +51,10 @@ interrupt_stack!(debug, @paranoid, |stack| {
 
 interrupt_stack!(non_maskable, @paranoid, |stack| {
     #[cfg(target_arch = "x86_64")]
+    if unsafe { crate::lockup::nmi(stack) } {
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
     unsafe { crate::profiling::nmi_handler(stack) };
 
     #[cfg(not(all(target_arch = "x86_64", feature = "profiling")))]

@@ -114,6 +114,7 @@ struct SwitchResultInner {
 ///
 /// The function also calls the signal handler after switching contexts.
 pub fn tick(token: &mut CleanLockToken) {
+    crate::lockup::beat(crate::time::monotonic(token));
     crate::context::lostwake::tick(token);
     let ticks_cell = &PercpuBlock::current().switch_internals.pit_ticks;
 

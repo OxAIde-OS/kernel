@@ -65,6 +65,9 @@ mod event;
 /// Logging
 mod log;
 
+/// Lockup dump (#36)
+mod lockup;
+
 /// Memory management
 mod memory;
 

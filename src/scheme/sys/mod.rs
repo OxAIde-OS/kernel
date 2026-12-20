@@ -32,6 +32,8 @@ mod exe;
 mod fdstat;
 mod iostat;
 mod irq;
+mod lastlockup;
+mod lockuptest;
 mod log;
 mod memstat;
 #[cfg(all(feature = "numa", target_arch = "x86_64"))]
@@ -77,6 +79,8 @@ const FILES: &[(&str, Kind)] = &[
     ("fdstat", Rd(fdstat::resource)),
     ("exe", Rd(exe::resource)),
     ("iostat", Rd(iostat::resource)),
+    ("lastlockup", Rd(lastlockup::resource)),
+    ("lockuptest", Rd(lockuptest::resource)),
     ("irq", Rd(irq::resource)),
     ("log", Rd(log::resource)),
     ("memstat", Rd(memstat::resource)),
