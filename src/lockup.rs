@@ -295,6 +295,8 @@ mod imp {
             for (i, b) in bytes.iter().enumerate() {
                 cmos_write(CMOS_BASE + i as u8, *b);
             }
+            let rb: [u8; 8] = core::array::from_fn(|i| cmos_read(CMOS_BASE + i as u8));
+            println!("lockup: saved page {:#x} len {len}, cmos now {:02x?}", PAGE_PHYS.load(Ordering::Relaxed), rb);
         }
         // (b) console + framebuffer; the console locks may be what is stuck, so break them
         unsafe {
@@ -316,6 +318,7 @@ mod imp {
         for (i, x) in b.iter_mut().enumerate() {
             *x = cmos_read(CMOS_BASE + i as u8);
         }
+        println!("lockup: cmos {:02x?}", b);
         if b[0] == 0x4c && b[1] == 0x55 && b[7] == b[..7].iter().fold(0x5au8, |a, x| a ^ x) {
             let mut p = 0usize;
             for i in 0..5 {
@@ -337,6 +340,7 @@ mod imp {
         }
         if let Some(frame) = crate::memory::allocate_frame(true) {
             PAGE_PHYS.store(frame.base().data(), Ordering::Relaxed);
+            println!("lockup: dump page at {:#x}", frame.base().data());
         }
     }
 
