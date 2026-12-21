@@ -36,6 +36,8 @@ static PIPES: RwLock<L1, HashMap<usize, Handle>> =
     RwLock::new(HashMap::with_hasher(DefaultHashBuilder::new()));
 
 const MAX_QUEUE_SIZE: usize = 65536;
+/// Writes of at most this many bytes are atomic (POSIX PIPE_BUF minimum).
+const PIPE_BUF: usize = 4096;
 
 // In almost all places where Rust (and LLVM) uses pointers, they are limited to nonnegative isize,
 // so this is fine.
@@ -353,17 +355,29 @@ impl KernelScheme for PipeScheme {
             return Err(Error::new(EBADF));
         }
         let pipe = Self::get_pipe(key, token)?;
+        let blocking = fcntl_flags & O_NONBLOCK as u32 == 0;
+
+        // POSIX: a blocking write to a pipe completes the whole request (it may block until the reader made room); only
+        // O_NONBLOCK writes, interrupted writes and a closed reader end give a short count. Returning after the first
+        // 64 KiB made callers that issue a single write() (e.g. uutils dd) silently drop the rest (#51). Writes of at most
+        // PIPE_BUF bytes stay atomic: they wait until the whole request fits.
+        let mut total = 0_usize;
+        let mut user_buf = user_buf;
 
         loop {
             let vec = pipe.queue.lock(token.token());
             let (mut vec, mut token) = vec.into_split();
 
             if !pipe.reader_is_alive.load(Ordering::Relaxed) {
-                return Err(Error::new(EPIPE));
+                return if total > 0 { Ok(total) } else { Err(Error::new(EPIPE)) };
             }
 
             let bytes_left = MAX_QUEUE_SIZE.saturating_sub(vec.len());
-            let bytes_to_write = core::cmp::min(bytes_left, user_buf.len());
+            let bytes_to_write = if blocking && total == 0 && user_buf.len() <= PIPE_BUF && bytes_left < user_buf.len() {
+                0
+            } else {
+                core::cmp::min(bytes_left, user_buf.len())
+            };
             let src_buf = user_buf
                 .limit(bytes_to_write)
                 .expect("bytes_to_write <= user_buf.len()");
@@ -378,7 +392,9 @@ impl KernelScheme for PipeScheme {
                 let chunk_byte_count = match chunk.copy_common_bytes_to_slice(&mut tmp_buf) {
                     Ok(c) => c,
                     Err(_) if idx > 0 => break,
-                    Err(error) => return Err(error),
+                    Err(error) => {
+                        return if total > 0 { Ok(total) } else { Err(error) };
+                    }
                 };
                 vec.extend(&tmp_buf[..chunk_byte_count]);
                 bytes_written += chunk_byte_count;
@@ -393,18 +409,24 @@ impl KernelScheme for PipeScheme {
                 );
                 pipe.read_condition.notify_locked(token.token());
 
-                return Ok(bytes_written);
-            } else if user_buf.is_empty() {
-                return Ok(0);
+                total += bytes_written;
+                user_buf = match user_buf.advance(bytes_written) {
+                    Some(rest) => rest,
+                    None => return Ok(total),
+                };
             }
 
-            if fcntl_flags & O_NONBLOCK as u32 != 0 {
-                return Err(Error::new(EAGAIN));
+            if user_buf.is_empty() {
+                return Ok(total);
+            }
+
+            if !blocking {
+                return if total > 0 { Ok(total) } else { Err(Error::new(EAGAIN)) };
             } else if !pipe
                 .write_condition
                 .wait(vec, "PipeWrite::write", &mut token)
             {
-                return Err(Error::new(EINTR));
+                return if total > 0 { Ok(total) } else { Err(Error::new(EINTR)) };
             }
         }
     }
