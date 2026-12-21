@@ -40,6 +40,7 @@ mod memstat;
 mod numa;
 mod stat;
 mod syscall;
+mod build_id;
 mod uname;
 
 enum Handle {
@@ -88,6 +89,7 @@ const FILES: &[(&str, Kind)] = &[
     ("numa", Rd(numa::resource)),
     ("syscall", Rd(syscall::resource)),
     ("uname", Rd(uname::resource)),
+    ("build_id", Rd(build_id::resource)),
     ("env", Rd(|_| Ok(Vec::from(crate::startup::init_env())))),
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     ("spurious_irq", Rd(interrupt::irq::spurious_irq_resource)),

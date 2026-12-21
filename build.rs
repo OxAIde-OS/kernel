@@ -62,7 +62,39 @@ fn parse_kconfig(arch: &str) -> Option<()> {
     Some(())
 }
 
+/// Unique per-build ID (old-tracker#52): `<git short hash>-<random uuid>`.
+fn build_id() -> String {
+    use std::io::Read;
+    let mut b = [0u8; 16];
+    let mut ok = false;
+    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+        ok = f.read_exact(&mut b).is_ok();
+    }
+    if !ok {
+        let t = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        b.copy_from_slice(&t.to_le_bytes());
+    }
+    b[6] = (b[6] & 0x0f) | 0x40;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    let h: String = b.iter().map(|x| format!("{x:02x}")).collect();
+    let uuid = format!("{}-{}-{}-{}-{}", &h[0..8], &h[8..12], &h[12..16], &h[16..20], &h[20..32]);
+    let git = Command::new("git")
+        .args(["rev-parse", "--short=8", "HEAD"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .unwrap_or_else(|| "nogit".into());
+    format!("{git}-{uuid}")
+}
+
 fn main() {
+    // a path that never exists: the script runs on every build, so every build gets a fresh ID
+    println!("cargo::rerun-if-changed=build-id.always-rerun");
+    println!("cargo::rustc-env=KERNEL_BUILD_ID={}", build_id());
     println!("cargo::rustc-env=TARGET={}", env::var("TARGET").unwrap());
     println!("cargo::rustc-check-cfg=cfg(dtb)");
 
