@@ -6,7 +6,7 @@
 
 #[cfg(not(target_arch = "x86_64"))]
 mod imp {
-    pub fn beat(_now_ns: u128) {}
+    pub fn beat(_token: &mut crate::sync::CleanLockToken) {}
     pub fn spin_tick(_lock: usize) {}
     pub fn init() {}
     pub fn last() -> alloc::vec::Vec<u8> {
@@ -30,12 +30,23 @@ mod imp {
     const BUF_LEN: usize = 6144;
     const MAGIC: u64 = 0x4c4f_434b_5550_3031; // "LOCKUP01"
 
-    static BEAT_NS: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
+    /// One cache line per CPU: these are written from every CPU's hot paths, and must neither share lines with each
+    /// other nor (by being plain owner-only stores) take locked bus cycles. (#36: the first version's `lock xadd` in
+    /// every spin iteration may have changed the timing of the freeze it was meant to catch.)
+    #[repr(align(64))]
+    struct Pad<T>(T);
+    impl<T> core::ops::Deref for Pad<T> {
+        type Target = T;
+        fn deref(&self) -> &T {
+            &self.0
+        }
+    }
+    static BEAT_NS: [Pad<AtomicU64>; MAX_CPUS] = [const { Pad(AtomicU64::new(0)) }; MAX_CPUS];
     // spin wait tracking: lock address, first tsc of this wait, last tsc a spin_tick saw
-    static W_ADDR: [AtomicUsize; MAX_CPUS] = [const { AtomicUsize::new(0) }; MAX_CPUS];
-    static W_START: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
-    static W_LAST: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
-    static SPINS: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
+    static W_ADDR: [Pad<AtomicUsize>; MAX_CPUS] = [const { Pad(AtomicUsize::new(0)) }; MAX_CPUS];
+    static W_START: [Pad<AtomicU64>; MAX_CPUS] = [const { Pad(AtomicU64::new(0)) }; MAX_CPUS];
+    static W_LAST: [Pad<AtomicU64>; MAX_CPUS] = [const { Pad(AtomicU64::new(0)) }; MAX_CPUS];
+    static SPINS: [Pad<AtomicU64>; MAX_CPUS] = [const { Pad(AtomicU64::new(0)) }; MAX_CPUS];
     // tsc calibration (ticks per millisecond), 0 = unknown
     static TSC_PER_MS: AtomicU64 = AtomicU64::new(0);
     static CAL_TSC: AtomicU64 = AtomicU64::new(0);
@@ -91,7 +102,19 @@ mod imp {
     }
 
     /// Called from every CPU's timer tick (with its monotonic time in ns).
-    pub fn beat(now_ns: u128) {
+    pub fn beat(token: &mut crate::sync::CleanLockToken) {
+        // Only the first ticks read the (MMIO) HPET to calibrate the TSC; afterwards time comes from the TSC.
+        let per_ms = TSC_PER_MS.load(Ordering::Relaxed);
+        let now_ns = if per_ms == 0 {
+            crate::time::monotonic(token)
+        } else {
+            let dt = tsc().saturating_sub(CAL_TSC.load(Ordering::Relaxed)) as u128;
+            CAL_NS.load(Ordering::Relaxed) as u128 + dt * 1_000_000 / per_ms as u128
+        };
+        beat_ns(now_ns);
+    }
+
+    fn beat_ns(now_ns: u128) {
         let me = cpu();
         BEAT_NS[me].store(now_ns as u64, Ordering::Relaxed);
         // calibrate the TSC against the monotonic clock once
@@ -122,8 +145,10 @@ mod imp {
     #[inline]
     pub fn spin_tick(lock: usize) {
         let me = cpu();
-        let n = SPINS[me].fetch_add(1, Ordering::Relaxed) + 1;
-        if n & 0x3fff != 0 {
+        // owner-only counter: plain load/store (no locked RMW) and a rare check
+        let n = SPINS[me].load(Ordering::Relaxed).wrapping_add(1);
+        SPINS[me].store(n, Ordering::Relaxed);
+        if n & 0xf_ffff != 0 {
             return;
         }
         let per_ms = TSC_PER_MS.load(Ordering::Relaxed);
@@ -131,7 +156,7 @@ mod imp {
             return;
         }
         let now = tsc();
-        let gap = per_ms * 100; // a spin_tick gap of 100 ms means a new wait
+        let gap = per_ms * 1000; // a spin_tick gap of 1 s means a new wait
         if W_ADDR[me].load(Ordering::Relaxed) != lock || now > W_LAST[me].load(Ordering::Relaxed) + gap {
             W_ADDR[me].store(lock, Ordering::Relaxed);
             W_START[me].store(now, Ordering::Relaxed);
@@ -269,7 +294,7 @@ mod imp {
             if sl.valid && c != me {
                 let _ = write!(w, "rip {:#x} rsp {:#x} cs {:#x} fl {:#x} ifl {} ", sl.rip, sl.rsp, sl.cs, sl.rflags, (sl.rflags >> 9) & 1);
             }
-            if wl != 0 && wage < 2000 {
+            if wl != 0 && wage < 4000 {
                 let _ = write!(w, "spin-wait lock {wl:#x} ");
             }
             let _ = write!(w, "bt");
@@ -296,7 +321,7 @@ mod imp {
                 }
             }
             // only a wait that was still going on (last spin_tick < 2 s ago) names the lock
-            let fresh = tsc().saturating_sub(W_LAST[me].load(Ordering::Relaxed)) / TSC_PER_MS.load(Ordering::Relaxed).max(1) < 2000;
+            let fresh = tsc().saturating_sub(W_LAST[me].load(Ordering::Relaxed)) / TSC_PER_MS.load(Ordering::Relaxed).max(1) < 4000;
             let lockaddr = if fresh { W_ADDR[me].load(Ordering::Relaxed) as u32 } else { 0 };
             rec[o..o + 4].copy_from_slice(&lockaddr.to_le_bytes());
             let csum = rec.iter().fold(0x5au8, |a, b| a ^ b);
