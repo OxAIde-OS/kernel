@@ -155,12 +155,14 @@ impl KernelScheme for PipeScheme {
 
         let can_remove = if is_write_not_read {
             pipe.writer_is_alive.store(false, Ordering::SeqCst);
+            pipe.sync_with_waiters(token);
             event::trigger(scheme_id, key, EVENT_READ | EVENT_HUP, token);
             pipe.read_condition.notify(token);
 
             !pipe.reader_is_alive.load(Ordering::SeqCst)
         } else {
             pipe.reader_is_alive.store(false, Ordering::SeqCst);
+            pipe.sync_with_waiters(token);
             event::trigger(
                 scheme_id,
                 key | WRITE_NOT_READ_BIT,
@@ -561,6 +563,19 @@ impl KernelScheme for PipeScheme {
                 return Err(Error::new(EINTR));
             }
         }
+    }
+}
+
+impl Pipe {
+    /// Lost-wakeup barrier for close(): a reader/writer checks `*_is_alive` and then registers on the wait condition
+    /// while HOLDING `queue` (or `fd_queue`); close() flipped the flag and notified without taking those locks, so a
+    /// notify landing between the waiter's check and its registration found an empty wait list and the waiter slept
+    /// forever (`tail` blocked in read(0) after the writer exited; about 1 in 450 forkstress pipelines on the SP3,
+    /// old-tracker#36). Acquiring and releasing both locks after the flag store waits out any waiter that checked
+    /// the old value until it is registered, so the following notify() cannot miss it.
+    fn sync_with_waiters(&self, token: &mut CleanLockToken) {
+        drop(self.queue.lock(token.token()));
+        drop(self.fd_queue.lock(token.token()));
     }
 }
 
