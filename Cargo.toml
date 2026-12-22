@@ -100,6 +100,8 @@ self_modifying = []
 acpi = []
 lpss_debug = []
 multi_core = ["acpi"]
+# Diagnostic: list contexts that left the context list but are still referenced (sys:stat). Off by default.
+ctx_leak = []
 numa = ["multi_core"]
 profiling = []
 drop_panic = []

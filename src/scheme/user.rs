@@ -308,7 +308,7 @@ impl UserInner {
                 // dying address space: nothing to unmap here.
                 to_close.extend(
                     fds.into_iter()
-                        .filter_map(|f| Arc::try_unwrap(f).ok())
+                        .filter_map(Arc::into_inner)
                         .map(RwLock::into_inner),
                 );
                 match context.upgrade() {
@@ -1134,7 +1134,7 @@ impl UserInner {
                         } else {
                             to_close = fds
                                 .into_iter()
-                                .filter_map(|f| Arc::try_unwrap(f).ok())
+                                .filter_map(Arc::into_inner)
                                 .map(RwLock::into_inner)
                                 .collect();
                         }

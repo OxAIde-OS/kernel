@@ -102,13 +102,13 @@ pub fn openat_into(
 
         match res? {
             OpenResult::SchemeLocal(number, internal_flags) => {
-                Arc::new(RwLock::new(FileDescription {
+                crate::context::file::counted(Arc::new(RwLock::new(FileDescription {
                     offset: 0,
                     internal_flags,
                     scheme_ref: scheme.downgrade(),
                     number,
                     flags: flags as u32,
-                }))
+                })))
             }
             OpenResult::External(desc) => desc,
         }
@@ -154,13 +154,13 @@ fn duplicate_file(
     drop(description);
 
     let new_description = match scheme.kdup(number, user_buf, caller_ctx, token)? {
-        OpenResult::SchemeLocal(number, internal_flags) => Arc::new(RwLock::new(FileDescription {
+        OpenResult::SchemeLocal(number, internal_flags) => crate::context::file::counted(Arc::new(RwLock::new(FileDescription {
             offset: 0,
             internal_flags,
             scheme_ref: scheme.downgrade(),
             number,
             flags,
-        })),
+        }))),
         OpenResult::External(desc) => desc,
     };
 

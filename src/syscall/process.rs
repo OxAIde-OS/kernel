@@ -48,11 +48,15 @@ pub fn exit_context(
     let (addrspace_opt, mut close_files) = {
         let mut context = context_lock.write(token.token());
         let (context, token) = context.token_split();
-        let close_files = Arc::try_unwrap(mem::take(&mut context.files))
-            .map_or_else(|_| FdTbl::new(), RwLock::into_inner);
+        // Arc::into_inner, not try_unwrap: when the last two threads of a process exit at the same time both
+        // try_unwrap calls can fail (each sees the other's reference), the table is then dropped by whoever
+        // releases last WITHOUT force_close_all, and its files (a pipe's write end, ...) are never closed.
+        // into_inner guarantees exactly one caller gets the value. (old-tracker#36)
+        let close_files = Arc::into_inner(mem::take(&mut context.files))
+            .map_or_else(FdTbl::new, RwLock::into_inner);
         let addrspace_opt = context
             .set_addr_space(None, token)
-            .and_then(|a| Arc::try_unwrap(a).ok());
+            .and_then(Arc::into_inner);
         drop(mem::replace(&mut context.syscall_head, SyscallFrame::Dummy));
         drop(mem::replace(&mut context.syscall_tail, SyscallFrame::Dummy));
         (addrspace_opt, close_files)

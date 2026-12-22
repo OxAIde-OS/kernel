@@ -32,12 +32,15 @@ mod exe;
 mod fdstat;
 mod iostat;
 mod irq;
+mod lastlockup;
+mod lockuptest;
 mod log;
 mod memstat;
 #[cfg(all(feature = "numa", target_arch = "x86_64"))]
 mod numa;
 mod stat;
 mod syscall;
+mod build_id;
 mod uname;
 
 enum Handle {
@@ -77,6 +80,8 @@ const FILES: &[(&str, Kind)] = &[
     ("fdstat", Rd(fdstat::resource)),
     ("exe", Rd(exe::resource)),
     ("iostat", Rd(iostat::resource)),
+    ("lastlockup", Rd(lastlockup::resource)),
+    ("lockuptest", Rd(lockuptest::resource)),
     ("irq", Rd(irq::resource)),
     ("log", Rd(log::resource)),
     ("memstat", Rd(memstat::resource)),
@@ -84,6 +89,7 @@ const FILES: &[(&str, Kind)] = &[
     ("numa", Rd(numa::resource)),
     ("syscall", Rd(syscall::resource)),
     ("uname", Rd(uname::resource)),
+    ("build_id", Rd(build_id::resource)),
     ("env", Rd(|_| Ok(Vec::from(crate::startup::init_env())))),
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     ("spurious_irq", Rd(interrupt::irq::spurious_irq_resource)),

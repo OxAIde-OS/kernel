@@ -239,6 +239,7 @@ impl<L: Level, T> Mutex<L, T> {
                     None => {
                         my_percpu.maybe_handle_tlb_shootdown();
                         core::hint::spin_loop();
+                        crate::lockup::spin_tick(self as *const _ as usize);
                         #[cfg(feature = "busy_panic")]
                         {
                             i -= 1;
@@ -385,6 +386,7 @@ impl<L: Level, T> RwLock<L, T> {
                     None => {
                         my_percpu.maybe_handle_tlb_shootdown();
                         core::hint::spin_loop();
+                        crate::lockup::spin_tick(self as *const _ as usize);
                         #[cfg(feature = "busy_panic")]
                         {
                             i -= 1;
@@ -425,6 +427,7 @@ impl<L: Level, T> RwLock<L, T> {
                     None => {
                         my_percpu.maybe_handle_tlb_shootdown();
                         core::hint::spin_loop();
+                        crate::lockup::spin_tick(self as *const _ as usize);
                         #[cfg(feature = "busy_panic")]
                         {
                             i -= 1;
@@ -456,6 +459,7 @@ impl<L: Level, T> RwLock<L, T> {
                     None => {
                         my_percpu.maybe_handle_tlb_shootdown();
                         core::hint::spin_loop();
+                        crate::lockup::spin_tick(self as *const _ as usize);
                         #[cfg(feature = "busy_panic")]
                         {
                             i -= 1;
@@ -517,6 +521,7 @@ impl<L: Level, T> RwLock<L, T> {
                     while self.inner.writer_count() != 0 || self.inner.reader_count() != 0 {
                         my_percpu.maybe_handle_tlb_shootdown();
                         core::hint::spin_loop();
+                        crate::lockup::spin_tick(self as *const _ as usize);
                         #[cfg(feature = "busy_panic")]
                         {
                             i -= 1;

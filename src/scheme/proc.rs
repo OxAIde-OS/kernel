@@ -167,6 +167,97 @@ struct Handle {
 }
 pub struct ProcScheme;
 
+/// The exiting thread's status handle was just removed from HANDLES; also remove the fd-table entry it was written
+/// through (the thread passes the fd; its user-table index is released by the thread itself before the write).
+/// Skipped unless the entry still is this very handle, because the freed index may already have been reused.
+fn drop_exit_status_fd(fd: Option<usize>, id: usize, token: &mut CleanLockToken) {
+    let Some(fd) = fd else { return };
+    let fh = FileHandle::from(fd);
+    let current_lock = context::current();
+    let file = {
+        let mut current = current_lock.read(token.token());
+        let (ctx, mut tok) = current.token_split();
+        ctx.get_file(fh, &mut tok)
+    };
+    let Some(file) = file else { return };
+    let is_ours = {
+        let desc = file.description.read(token.token());
+        desc.number == id
+            && desc
+                .scheme_ref
+                .upgrade()
+                .is_ok_and(|s| matches!(s, KernelSchemes::Global(GlobalSchemes::Proc)))
+    };
+    drop(file);
+    if !is_ours {
+        return;
+    }
+    let removed = {
+        let mut current = current_lock.read(token.token());
+        let (ctx, mut tok) = current.token_split();
+        ctx.remove_file(fh, &mut tok)
+    };
+    if let Some(f) = removed {
+        let _ = f.close(token);
+    }
+}
+
+/// ctx_leak diagnostic: kind of the proc-scheme handle with this id, if it still exists.
+#[cfg(feature = "ctx_leak")]
+pub fn handle_kind(id: usize, token: &mut CleanLockToken) -> &'static str {
+    let g = HANDLES.read(token.token());
+    match g.get(&id).map(|h| &h.kind) {
+        None => "none",
+        Some(ContextHandle::Authority) => "Authority",
+        Some(ContextHandle::Attr) => "Attr",
+        Some(ContextHandle::Status { .. }) => "Status",
+        Some(ContextHandle::Regs(_)) => "Regs",
+        Some(ContextHandle::Sighandler) => "Sighandler",
+        Some(ContextHandle::Start) => "Start",
+        Some(ContextHandle::NewFiletable { .. }) => "NewFiletable",
+        Some(ContextHandle::Filetable { .. }) => "Filetable",
+        Some(ContextHandle::AddrSpace { .. }) => "AddrSpace",
+        Some(ContextHandle::CurrentAddrSpace) => "CurrentAddrSpace",
+        Some(ContextHandle::AwaitingAddrSpaceChange { .. }) => "AwaitingAddrSpaceChange",
+        Some(ContextHandle::CurrentFiletable) => "CurrentFiletable",
+        Some(ContextHandle::AwaitingFiletableChange { .. }) => "AwaitingFiletableChange",
+        Some(ContextHandle::OpenViaDup) => "OpenViaDup",
+        Some(ContextHandle::SchedAffinity) => "SchedAffinity",
+        Some(ContextHandle::MmapMinAddr(_)) => "MmapMinAddr",
+    }
+}
+
+/// ctx_leak diagnostic: the proc-scheme handles that hold a strong reference to `ctx`, as `kind#id` strings.
+#[cfg(feature = "ctx_leak")]
+pub fn ctx_handles(ctx: &Arc<ContextLock>, token: &mut CleanLockToken) -> alloc::string::String {
+    let g = HANDLES.read(token.token());
+    let mut out = alloc::string::String::new();
+    for (id, h) in g.iter() {
+        if Arc::ptr_eq(&h.context, ctx) {
+            let k = match &h.kind {
+                ContextHandle::Authority => "Authority",
+                ContextHandle::Attr => "Attr",
+                ContextHandle::Status { .. } => "Status",
+                ContextHandle::Regs(_) => "Regs",
+                ContextHandle::Sighandler => "Sighandler",
+                ContextHandle::Start => "Start",
+                ContextHandle::NewFiletable { .. } => "NewFiletable",
+                ContextHandle::Filetable { .. } => "Filetable",
+                ContextHandle::AddrSpace { .. } => "AddrSpace",
+                ContextHandle::CurrentAddrSpace => "CurrentAddrSpace",
+                ContextHandle::AwaitingAddrSpaceChange { .. } => "AwaitingAddrSpaceChange",
+                ContextHandle::CurrentFiletable => "CurrentFiletable",
+                ContextHandle::AwaitingFiletableChange { .. } => "AwaitingFiletableChange",
+                ContextHandle::OpenViaDup => "OpenViaDup",
+                ContextHandle::SchedAffinity => "SchedAffinity",
+                ContextHandle::MmapMinAddr(_) => "MmapMinAddr",
+            };
+            out += &alloc::format!(" {}#{}", k, id);
+        }
+    }
+    out
+}
+
 static NEXT_ID: AtomicUsize = AtomicUsize::new(1);
 static HANDLES: RwLock<L1, HashMap<usize, Handle>> =
     RwLock::new(HashMap::with_hasher(DefaultHashBuilder::new()));
@@ -1307,9 +1398,12 @@ impl ContextHandle {
                             //trace!("FORCEKILL SELF {} {}", context.read().debug_id, context.read().pid);
                             // The following functionality simplifies the cleanup step when detached threads
                             // terminate.
+                            let mut status_fd = None;
                             if let Some(post_unmap) = args.next() {
                                 let base = post_unmap?;
                                 let size = args.next().ok_or(Error::new(EINVAL))??;
+                                // Optional: the fd this handle was written through, so its fd-table entry can go too.
+                                status_fd = args.next().and_then(|r| r.ok());
 
                                 if size > 0 {
                                     let addrsp = AddrSpace::current()?;
@@ -1326,7 +1420,22 @@ impl ContextHandle {
                                 }
                             }
                             drop(context);
-                            crate::syscall::exit_this_context(None, token);
+                            // The exiting thread never returns to close this status handle (the user-side fd
+                            // stays in the shared fd table), and the handle holds the strong reference that keeps
+                            // the dead Context alive forever: drop it here (old-tracker#36: ~1.1 KB of kernel
+                            // heap leaked per exited thread).
+                            HANDLES.write(token.token()).remove(&id);
+                            drop_exit_status_fd(status_fd, id, token);
+                            // Do not diverge here: the syscall frames above us hold clones (the status
+                            // description, ...) that would never be dropped, one leaked FileDescription per
+                            // exited thread. Mark the context as killed and return; syscall() exits it as soon as
+                            // `inner` (and everything it owns) is gone.
+                            context::current().write(token.token()).being_sigkilled = true;
+                            crate::percpu::PercpuBlock::current()
+                                .switch_internals
+                                .being_sigkilled
+                                .set(true);
+                            return Ok(size_of::<usize>());
                         } else {
                             let cpu_id = {
                                 let mut ctxt = context.write(token.token());
@@ -1390,9 +1499,12 @@ impl ContextHandle {
                             //trace!("FORCEKILL SELF {} {}", context.read().debug_id, context.read().pid);
                             // The following functionality simplifies the cleanup step when detached threads
                             // terminate.
+                            let mut status_fd = None;
                             if let Some(post_unmap) = args.next() {
                                 let base = post_unmap?;
                                 let size = args.next().ok_or(Error::new(EINVAL))??;
+                                // Optional: the fd this handle was written through, so its fd-table entry can go too.
+                                status_fd = args.next().and_then(|r| r.ok());
 
                                 if size > 0 {
                                     let addrsp = AddrSpace::current()?;
@@ -1409,7 +1521,22 @@ impl ContextHandle {
                                 }
                             }
                             drop(context);
-                            crate::syscall::exit_this_context(None, token);
+                            // The exiting thread never returns to close this status handle (the user-side fd
+                            // stays in the shared fd table), and the handle holds the strong reference that keeps
+                            // the dead Context alive forever: drop it here (old-tracker#36: ~1.1 KB of kernel
+                            // heap leaked per exited thread).
+                            HANDLES.write(token.token()).remove(&id);
+                            drop_exit_status_fd(status_fd, id, token);
+                            // Do not diverge here: the syscall frames above us hold clones (the status
+                            // description, ...) that would never be dropped, one leaked FileDescription per
+                            // exited thread. Mark the context as killed and return; syscall() exits it as soon as
+                            // `inner` (and everything it owns) is gone.
+                            context::current().write(token.token()).being_sigkilled = true;
+                            crate::percpu::PercpuBlock::current()
+                                .switch_internals
+                                .being_sigkilled
+                                .set(true);
+                            return Ok(size_of::<usize>());
                         } else {
                             Err(Error::new(EPERM))
                         }

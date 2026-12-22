@@ -36,12 +36,54 @@ pub fn resource(token: &mut CleanLockToken) -> Result<Vec<u8>> {
         futex_subcribers: {futex_subs}\n\
         idling_cpu_count: {idling_cpu}\n\
         pipe_subcribers: {pipe_subs}\n\
+        heap_alloc: {} {}\n\
+        heap_dealloc: {} {}\n\
+        heap_class: {} {}\n\
+        heap_fall: {} {}\n\
+        heap_fall_sizes: {}\n\
+        heap_live: {}\n\
         timeout_subscribers: {timeout_subs}\n",
         get_cpu_stats(),
         get_irq_stats(),
         get_contexts_count(),
+        crate::allocator::linked_list::ALLOC_CYC.load(core::sync::atomic::Ordering::Relaxed),
+        crate::allocator::linked_list::ALLOC_CNT.load(core::sync::atomic::Ordering::Relaxed),
+        crate::allocator::linked_list::DEALLOC_CYC.load(core::sync::atomic::Ordering::Relaxed),
+        crate::allocator::linked_list::DEALLOC_CNT.load(core::sync::atomic::Ordering::Relaxed),
+        crate::allocator::linked_list::CLASS_CYC.load(core::sync::atomic::Ordering::Relaxed),
+        crate::allocator::linked_list::CLASS_CNT.load(core::sync::atomic::Ordering::Relaxed),
+        crate::allocator::linked_list::FALL_CYC.load(core::sync::atomic::Ordering::Relaxed),
+        crate::allocator::linked_list::FALL_CNT.load(core::sync::atomic::Ordering::Relaxed),
+        {
+            use core::fmt::Write;
+            let mut o = String::new();
+            for (b, c) in crate::allocator::linked_list::FALL_SIZES.iter().enumerate() {
+                let n = c.load(core::sync::atomic::Ordering::Relaxed);
+                if n != 0 {
+                    let _ = write!(o, "{}:{} ", b, n);
+                }
+            }
+            o
+        },
+        {
+            use core::fmt::Write;
+            let mut o = String::new();
+            for (i, c) in crate::allocator::linked_list::LIVE.iter().enumerate() {
+                let n = c.load(core::sync::atomic::Ordering::Relaxed);
+                let _ = write!(o, "{}:{} ", if i == 11 { 0 } else { 16usize << i }, n);
+            }
+            o
+        },
     );
 
+    #[cfg(feature = "ctx_leak")]
+    let res = {
+        let mut res = res;
+        res.push_str(&crate::context::ctx_leak_report(token));
+        res
+    };
+    let mut res = res;
+    crate::allocator::track64::write_report(&mut res);
     Ok(res.into_bytes())
 }
 

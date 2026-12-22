@@ -280,6 +280,11 @@ pub fn syscall(
     debug_start([a, b, c, d, e, f, g], token);
 
     let result = inner(a, b, c, d, e, f, g, token);
+    // A context that killed itself from inside the syscall (a thread exiting through its status handle) leaves here,
+    // after the frames of `inner` have dropped everything they owned.
+    if PercpuBlock::current().switch_internals.being_sigkilled.get() {
+        crate::syscall::process::exit_this_context(None, token);
+    }
 
     debug_end([a, b, c, d, e, f, g], result, token);
 

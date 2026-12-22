@@ -96,6 +96,8 @@ pub struct ContextQueueValue {
 pub struct RunContextData {
     queue: BTreeMap<ContextQueueKey, ContextQueueValue>,
     timers: BTreeSet<(u128, WeakContextRef)>, // (wake, context)
+    /// Prune stale timers (contexts woken before their deadline) once `timers` grows past this.
+    timers_prune_at: usize,
     v: u64,
     total_weight: u64,
     min_vtime: u64,
@@ -106,6 +108,7 @@ impl RunContextData {
         Self {
             queue: BTreeMap::new(),
             timers: BTreeSet::new(),
+            timers_prune_at: 256,
             v: 0,
             total_weight: 0,
             min_vtime: 0,
@@ -344,6 +347,8 @@ pub fn spawn(
     context.userspace = userspace_allowed;
 
     let context_lock = Arc::new(ContextLock::new(context));
+    #[cfg(feature = "ctx_leak")]
+    ALL_CONTEXTS.lock().push(Arc::downgrade(&context_lock));
     let context_ref = ContextRef(Arc::clone(&context_lock));
     contexts_mut(token.downgrade()).insert(context_ref);
 
@@ -414,4 +419,77 @@ pub fn get_contexts_stats(token: &mut CleanLockToken) -> [usize; 6] {
         syscall_switches,
         idling_cpu,
     ]
+}
+
+#[cfg(feature = "ctx_leak")]
+pub static ALL_CONTEXTS: spin::Mutex<alloc::vec::Vec<alloc::sync::Weak<ContextLock>>> = spin::Mutex::new(alloc::vec::Vec::new());
+
+/// Contexts that are no longer in the context list but still have strong references.
+#[cfg(feature = "ctx_leak")]
+pub fn ctx_leak_report(token: &mut CleanLockToken) -> alloc::string::String {
+    use alloc::{format, string::String, vec::Vec};
+    let all: Vec<_> = {
+        let mut g = ALL_CONTEXTS.lock();
+        g.retain(|w| w.strong_count() > 0);
+        g.iter().filter_map(|w| w.upgrade()).collect()
+    };
+    let listed: alloc::collections::BTreeSet<usize> =
+        contexts(token.token().downgrade()).iter().map(|c| Arc::as_ptr(&c.0) as usize).collect();
+    let mut out = String::new();
+    let mut n = 0usize;
+    for c in all.iter() {
+        if listed.contains(&(Arc::as_ptr(c) as usize)) {
+            continue;
+        }
+        n += 1;
+        if n <= 12 {
+            let hs = crate::scheme::proc::ctx_handles(c, token);
+            let g = c.read(token.token());
+            out += &format!(
+                "ctxleak: id {} strong {} weak {} status {:?} reason {} files_strong {} has_as {} owner {:?} name {} handles{}\n",
+                g.debug_id, Arc::strong_count(c) - 1, Arc::weak_count(c), g.status, g.status_reason,
+                Arc::strong_count(&g.files), g.addr_space.is_some(), g.owner_proc_id, g.name.as_str(),
+                hs,
+            );
+        }
+    }
+    // descriptions that are alive but in no context's fd table
+    let mut in_tables: alloc::collections::BTreeSet<usize> = alloc::collections::BTreeSet::new();
+    let ctxs: Vec<Arc<ContextLock>> = contexts(token.token().downgrade()).iter().map(|c| Arc::clone(&c.0)).collect();
+    for c in ctxs.iter() {
+        let mut g = c.read(token.token());
+        let (ctx, mut tok) = g.token_split();
+        let files = ctx.files.read(tok.token());
+        for (_, f) in files.enumerate_fds() {
+            in_tables.insert(Arc::as_ptr(&f.description) as usize);
+        }
+    }
+    let descs: Vec<_> = {
+        let mut g = file::ALL_DESCS.lock();
+        g.retain(|w| w.strong_count() > 0);
+        g.iter().filter_map(|w| w.upgrade()).collect()
+    };
+    let mut dn = 0usize;
+    let mut dout = String::new();
+    for d in descs.iter() {
+        if in_tables.contains(&(Arc::as_ptr(d) as usize)) {
+            continue;
+        }
+        dn += 1;
+        if dn <= 10 {
+            let num = d.read(token.token()).number;
+            let hk = crate::scheme::proc::handle_kind(num, token);
+            let g = d.read(token.token());
+            dout += &format!("handle_kind {} ", hk);
+            dout += &format!("descleak: scheme {:?} number {} strong {} flags {:#x}\n", g.scheme_ref.upgrade().map(|s| s.scheme_id().get()).ok(), g.number, Arc::strong_count(d) - 1, g.flags);
+        }
+    }
+    out += &format!("descleak_total: {}\n", dn);
+    out += &dout;
+    format!(
+        "ctxleak_total: {}\nfdtbl_live: {}\nfiledesc_live: {}\n",
+        n,
+        context::FDTBL_LIVE.load(core::sync::atomic::Ordering::Relaxed),
+        file::FD_LIVE.load(core::sync::atomic::Ordering::Relaxed)
+    ) + &out
 }
