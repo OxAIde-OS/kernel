@@ -494,7 +494,7 @@ pub(super) fn start_secondaries() {
         return;
     };
     let Some(gic_capacity) = crate::arch::device::irqchip::cpu_capacity() else {
-        error!("CPU activation unavailable: PSCI secondary boot currently requires GICv2");
+        error!("CPU activation unavailable: secondary boot needs a GICv2 or the BCM2836 local controller");
         return;
     };
     if resources.slots.len() + 1 > gic_capacity {
@@ -777,7 +777,7 @@ unsafe extern "C" fn secondary_start(args_ptr: *const BootArgs) -> ! {
     while !saw_sgi || !saw_timer {
         let (raw_iar, hwirq, _) = crate::arch::device::irqchip::acknowledge_root();
         if hwirq < 1020 {
-            if hwirq == crate::arch::ipi::IpiKind::Wakeup as u32 {
+            if crate::arch::ipi::kind_of(hwirq) == Some(crate::arch::ipi::IpiKind::Wakeup as u32) {
                 crate::arch::device::irqchip::end_root(raw_iar);
                 saw_sgi = true;
             } else if crate::arch::device::generic_timer::complete_ap_self_test(hwirq, raw_iar) {
