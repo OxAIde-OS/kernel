@@ -50,8 +50,24 @@ pub fn ipi_single(kind: IpiKind, target: &PercpuBlock) {
     }
 }
 
+/// The IPI kind number carried by a hardware interrupt number, if it is an IPI: SGI 0/1 on a GIC, and
+/// `IPI_HWIRQ_BASE + kind` for BCM2836 mailboxes (where numbers 0..=3 are the local timers).
+pub(crate) fn kind_of(hwirq: u32) -> Option<u32> {
+    use crate::arch::device::irqchip::IPI_HWIRQ_BASE;
+    if (IPI_HWIRQ_BASE..IPI_HWIRQ_BASE + 2).contains(&hwirq) {
+        Some(hwirq - IPI_HWIRQ_BASE)
+    } else if hwirq < IPI_HWIRQ_BASE && !crate::arch::device::irqchip::mailbox_ipis() {
+        Some(hwirq)
+    } else {
+        None
+    }
+}
+
 pub(crate) fn handle(hwirq: u32, raw_iar: u32) -> bool {
     let mut preempt = false;
+    let Some(hwirq) = kind_of(hwirq) else {
+        return false;
+    };
     let handled = match hwirq {
         x if x == IpiKind::Wakeup as u32 => {
             // Cross-CPU scheduler wakeups are queued per CPU. Drain this CPU's
