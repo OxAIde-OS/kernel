@@ -220,49 +220,56 @@ fn switch_inner(
     schedule_time: u128,
     token: &mut CleanLockToken,
 ) -> SwitchResult {
-    if try_direct_switch_back(percpu, schedule_time, token) {
+    loop {
+        if try_direct_switch_back(percpu, schedule_time, token) {
+            return SwitchResult::Switched;
+        }
+
+        let (prev_sched_guard, next_sched_guard, next_addrsp_guard, schedule_time) =
+            match schedule(percpu, schedule_time, token) {
+                ScheduleResult::Picked {
+                    prev_sched_context,
+                    next_sched_context,
+                    next_address_space,
+                    schedule_time,
+                } => (
+                    prev_sched_context,
+                    next_sched_context,
+                    next_address_space,
+                    schedule_time,
+                ),
+                // didn't change sched context, so will not change current context
+                ScheduleResult::AlreadyCurrent => return SwitchResult::Switched,
+                ScheduleResult::RetrySwitchBack => {
+                    percpu.maybe_handle_tlb_shootdown();
+                    core::hint::spin_loop();
+                    continue;
+                }
+                ScheduleResult::AllContextsIdle => {
+                    percpu.stats.set_state(cpu_stats::CpuState::Idle);
+
+                    return SwitchResult::AllContextsIdle;
+                }
+            };
+
+        let was_idle = Arc::ptr_eq(
+            ArcContextLockWriteGuard::rwlock(&prev_sched_guard),
+            percpu.switch_internals.idle_ctxt.borrow().as_ref().unwrap(),
+        );
+
+        unsafe {
+            switch_to(
+                percpu,
+                prev_sched_guard,
+                next_sched_guard,
+                next_addrsp_guard,
+                schedule_time,
+                was_idle,
+            );
+        }
+
         return SwitchResult::Switched;
     }
-
-    let (prev_sched_guard, next_sched_guard, next_addrsp_guard, schedule_time) =
-        match schedule(percpu, schedule_time, token) {
-            ScheduleResult::Picked {
-                prev_sched_context,
-                next_sched_context,
-                next_address_space,
-                schedule_time,
-            } => (
-                prev_sched_context,
-                next_sched_context,
-                next_address_space,
-                schedule_time,
-            ),
-            // didn't change sched context, so will not change current context
-            ScheduleResult::AlreadyCurrent => return SwitchResult::Switched,
-            ScheduleResult::AllContextsIdle => {
-                percpu.stats.set_state(cpu_stats::CpuState::Idle);
-
-                return SwitchResult::AllContextsIdle;
-            }
-        };
-
-    let was_idle = Arc::ptr_eq(
-        ArcContextLockWriteGuard::rwlock(&prev_sched_guard),
-        percpu.switch_internals.idle_ctxt.borrow().as_ref().unwrap(),
-    );
-
-    unsafe {
-        switch_to(
-            percpu,
-            prev_sched_guard,
-            next_sched_guard,
-            next_addrsp_guard,
-            schedule_time,
-            was_idle,
-        );
-    }
-
-    SwitchResult::Switched
 }
 enum ScheduleResult {
     Picked {
@@ -272,6 +279,7 @@ enum ScheduleResult {
         schedule_time: u128,
     },
     AlreadyCurrent,
+    RetrySwitchBack,
     AllContextsIdle,
 }
 
@@ -557,7 +565,32 @@ fn schedule(
     ) {
         NextContextResult::CurrentContext => (cur_context_guard.take().unwrap(), None, true),
         NextContextResult::Other(guard, addr_space) => (guard, addr_space, false),
-        NextContextResult::None => return ScheduleResult::AllContextsIdle,
+        NextContextResult::None => {
+            if let Some(cur) = cur_context_guard {
+                // After a direct switch, `cur` (current_ctxt) is not `prev_context_guard`
+                // (sched_ctxt). `select_next_context()` returns `None` when keeping the
+                // runnable `sched_ctxt` with nothing better queued; returning `AllContextsIdle`
+                // would resume `cur` instead. If `cur` had just blocked (e.g. EventQueue::read
+                // or UserInner::read), WaitCondition::wait_inner removes it from the wait list
+                // and logs "spurious wake ... unblocked by None, status Blocked", returning EINTR
+                // while `status` stays Blocked — leaving it unschedulable forever (#50).
+                let addr_space = match prev_context_guard.addr_space().ok() {
+                    Some(addrsp) => match addrsp.inner.try_read(token.token()) {
+                        Some(guard) => Some(unsafe { AddrSpaceSwitchReadGuard::new(guard) }),
+                        None => return ScheduleResult::RetrySwitchBack,
+                    },
+                    None => None,
+                };
+                prev_context_guard.schedule_time = schedule_time;
+                return ScheduleResult::Picked {
+                    prev_sched_context: cur,
+                    next_sched_context: prev_context_guard,
+                    next_address_space: addr_space,
+                    schedule_time,
+                };
+            }
+            return ScheduleResult::AllContextsIdle;
+        }
     };
 
     #[cfg(feature = "sched_trace")]
