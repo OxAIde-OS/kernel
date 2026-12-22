@@ -42,7 +42,9 @@ pub fn resource(token: &mut CleanLockToken) -> Result<Vec<u8>> {
         heap_fall: {} {}\n\
         heap_fall_sizes: {}\n\
         heap_live: {}\n\
-        timeout_subscribers: {timeout_subs}\n",
+        timeout_subscribers: {timeout_subs}\n\
+        switch_giveups: {}\n\
+        spurious_wakes: {}\n",
         get_cpu_stats(),
         get_irq_stats(),
         get_contexts_count(),
@@ -74,6 +76,8 @@ pub fn resource(token: &mut CleanLockToken) -> Result<Vec<u8>> {
             }
             o
         },
+        crate::context::switch::SWITCH_GIVEUPS.load(core::sync::atomic::Ordering::Relaxed),
+        crate::sync::wait_condition::SPURIOUS_WAKES.load(core::sync::atomic::Ordering::Relaxed),
     );
 
     #[cfg(feature = "ctx_leak")]
