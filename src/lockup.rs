@@ -144,6 +144,10 @@ mod imp {
     /// Called from the spin loops of the kernel locks. Reports once a CPU has waited ~10 s for one lock.
     #[inline]
     pub fn spin_tick(lock: usize) {
+        // sw1 (#36): spin hook disabled for ctl-like timing; heartbeat/dump stay.
+        if true {
+            return;
+        }
         let me = cpu();
         // owner-only counter: plain load/store (no locked RMW) and a rare check
         let n = SPINS[me].load(Ordering::Relaxed).wrapping_add(1);

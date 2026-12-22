@@ -197,8 +197,6 @@ fn switch_inner(
     schedule_time: u128,
     token: &mut CleanLockToken,
 ) -> SwitchResult {
-    // Bounded: see the AllContextsIdle arm.
-    let mut retries = 0;
     loop {
         if try_direct_switch_back(percpu, schedule_time, token) {
             return SwitchResult::Switched;
@@ -219,33 +217,12 @@ fn switch_inner(
                 ),
                 // didn't change sched context, so will not change current context
                 ScheduleResult::AlreadyCurrent => return SwitchResult::Switched,
+                ScheduleResult::RetrySwitchBack => {
+                    percpu.maybe_handle_tlb_shootdown();
+                    core::hint::spin_loop();
+                    continue;
+                }
                 ScheduleResult::AllContextsIdle => {
-                    // schedule() "keeps running" the sched context when it is runnable and
-                    // nothing better exists. After a direct switch the current context is
-                    // not the sched context: if the sched context was woken after
-                    // try_direct_switch_back saw it blocked (by another thread of the scheme
-                    // handler answering the request, e.g. redoxfs' worker), returning here
-                    // resumes the *current*, blocked context. Its wait then returns with the
-                    // context still marked Blocked (spurious wake, EINTR), and the next
-                    // timeslice switch-out leaves it unscheduled forever. Go back instead.
-                    let split = {
-                        let cur = percpu.switch_internals.current_ctxt.borrow();
-                        let sched = percpu.switch_internals.sched_ctxt.borrow();
-                        match (cur.as_ref(), sched.as_ref()) {
-                            (Some(c), Some(s)) if !Arc::ptr_eq(c, s) => {
-                                // Only worth retrying if it was woken (a busy lock counts).
-                                s.try_read(token.token())
-                                    .is_none_or(|g| g.status.is_runnable())
-                            }
-                            _ => false,
-                        }
-                    };
-                    if split && retries < 16 {
-                        retries += 1;
-                        percpu.maybe_handle_tlb_shootdown();
-                        continue;
-                    }
-
                     percpu.stats.set_state(cpu_stats::CpuState::Idle);
 
                     return SwitchResult::AllContextsIdle;
@@ -279,6 +256,7 @@ enum ScheduleResult {
         schedule_time: u128,
     },
     AlreadyCurrent,
+    RetrySwitchBack,
     AllContextsIdle,
 }
 
@@ -545,7 +523,32 @@ fn schedule(
     ) {
         NextContextResult::CurrentContext => (cur_context_guard.take().unwrap(), None, true),
         NextContextResult::Other(guard, addr_space) => (guard, addr_space, false),
-        NextContextResult::None => return ScheduleResult::AllContextsIdle,
+        NextContextResult::None => {
+            if let Some(cur) = cur_context_guard {
+                // After a direct switch, `cur` (current_ctxt) is not `prev_context_guard`
+                // (sched_ctxt). `select_next_context()` returns `None` when keeping the
+                // runnable `sched_ctxt` with nothing better queued; returning `AllContextsIdle`
+                // would resume `cur` instead. If `cur` had just blocked (e.g. EventQueue::read
+                // or UserInner::read), WaitCondition::wait_inner removes it from the wait list
+                // and logs "spurious wake ... unblocked by None, status Blocked", returning EINTR
+                // while `status` stays Blocked — leaving it unschedulable forever (#50).
+                let addr_space = match prev_context_guard.addr_space().ok() {
+                    Some(addrsp) => match addrsp.inner.try_read(token.token()) {
+                        Some(guard) => Some(unsafe { AddrSpaceSwitchReadGuard::new(guard) }),
+                        None => return ScheduleResult::RetrySwitchBack,
+                    },
+                    None => None,
+                };
+                prev_context_guard.schedule_time = schedule_time;
+                return ScheduleResult::Picked {
+                    prev_sched_context: cur,
+                    next_sched_context: prev_context_guard,
+                    next_address_space: addr_space,
+                    schedule_time,
+                };
+            }
+            return ScheduleResult::AllContextsIdle;
+        }
     };
 
     *percpu.switch_internals.sched_ctxt.borrow_mut() = Some(Arc::clone(
