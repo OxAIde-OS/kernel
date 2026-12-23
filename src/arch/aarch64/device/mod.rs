@@ -47,18 +47,25 @@ unsafe fn init_root_ic(fdt: &Fdt) {
 pub unsafe fn init_devicetree(fdt: &Fdt) {
     unsafe {
         info!("PSCI INIT");
+        crate::devices::uart_tegra_tcu::early_puts("D PSCI INIT\r\n");
         psci::init(fdt);
         info!("CPU TOPOLOGY INIT");
+        crate::devices::uart_tegra_tcu::early_puts("D CPU TOPOLOGY INIT\r\n");
         cpu::init_topology(fdt);
         info!("IRQCHIP INIT");
+        crate::devices::uart_tegra_tcu::early_puts("D IRQCHIP INIT\r\n");
         crate::dtb::irqchip::init(&fdt);
         init_root_ic(&fdt);
         info!("GIT INIT");
+        crate::devices::uart_tegra_tcu::early_puts("D GIT INIT\r\n");
         generic_timer::init(fdt);
         info!("SERIAL INIT");
+        crate::devices::uart_tegra_tcu::early_puts("D SERIAL INIT\r\n");
         serial::init(fdt);
         info!("RTC INIT");
+        crate::devices::uart_tegra_tcu::early_puts("D RTC INIT\r\n");
         rtc::init(fdt);
+        crate::devices::uart_tegra_tcu::early_puts("D done\r\n");
     }
 }
 

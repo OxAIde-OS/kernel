@@ -108,6 +108,22 @@ unsafe extern "C" fn start(args_ptr: *const KernelArgs) -> ! {
                 );
             }
 
+            if let Ok((dtb, _)) = &dtb_res {
+                use crate::devices::uart_tegra_tcu::early_puts as p;
+                let mut n = 0;
+                for (depth, node) in dtb.root().all_nodes() {
+                    n += 1;
+                    if n > 400 {
+                        break;
+                    }
+                    for _ in 0..depth {
+                        p(" ");
+                    }
+                    p(node.name);
+                    p("\r\n");
+                }
+            }
+
             info!("Redox OS starting...");
             args.print();
 

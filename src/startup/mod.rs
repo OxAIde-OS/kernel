@@ -156,12 +156,16 @@ static BSP_READY: AtomicBool = AtomicBool::new(false);
 /// This is the kernel entry point for the primary CPU. The arch crate is responsible for calling this
 pub(crate) fn kmain(bootstrap: Bootstrap, kmain_kstack: Kstack) -> ! {
     let mut token = unsafe { CleanLockToken::new() };
+    #[cfg(target_arch = "aarch64")]
+    crate::devices::uart_tegra_tcu::early_puts("M0 kmain\r\n");
 
     //Initialize the first context, stored in kernel/src/context/mod.rs
     context::init(&mut token, kmain_kstack);
     // EMPTY_CR3 and the BSP idle context must exist before secondary CPUs are
     // released into their own context initialization.
     BSP_READY.store(true, Ordering::Release);
+    #[cfg(target_arch = "aarch64")]
+    crate::devices::uart_tegra_tcu::early_puts("M1 ctx init\r\n");
     #[cfg(feature = "frame_audit")]
     rmm::PTE_HOOK.store(crate::memory::pte_write_hook as usize, Ordering::Relaxed);
 
@@ -185,11 +189,15 @@ pub(crate) fn kmain(bootstrap: Bootstrap, kmain_kstack: Kstack) -> ! {
             }
         );
         info!("SECONDARY CPU INIT");
+        crate::devices::uart_tegra_tcu::early_puts("M2 secondaries\r\n");
         crate::arch::device::cpu::start_secondaries();
+        crate::devices::uart_tegra_tcu::early_puts("M3 secondaries up\r\n");
     }
 
     //Initialize global schemes, such as `acpi:`.
     scheme::init_globals();
+    #[cfg(target_arch = "aarch64")]
+    crate::devices::uart_tegra_tcu::early_puts("M4 schemes\r\n");
 
     debug!("BSP: {} CPUs", crate::cpu_count());
     debug!("Env: {:?}", ::core::str::from_utf8(bootstrap.env));
@@ -220,6 +228,8 @@ pub(crate) fn kmain(bootstrap: Bootstrap, kmain_kstack: Kstack) -> ! {
         }
     }
 
+    #[cfg(target_arch = "aarch64")]
+    crate::devices::uart_tegra_tcu::early_puts("M5 run_userspace\r\n");
     #[cfg(all(target_arch = "x86_64", feature = "numa"))]
     crate::numa::dump_info();
     run_userspace(&mut token)
