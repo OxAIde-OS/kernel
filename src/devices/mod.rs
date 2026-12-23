@@ -5,3 +5,4 @@ pub mod uart_16550;
 pub mod uart_cadence;
 pub mod uart_meson;
 pub mod uart_pl011;
+pub mod uart_tegra_tcu;

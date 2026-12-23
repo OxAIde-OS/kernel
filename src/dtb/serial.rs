@@ -1,9 +1,10 @@
 use fdt::properties::{values::StringList, PHandle};
+use rmm::PhysicalAddress;
 use spin::Mutex;
 use syscall::MmioPtr;
 
 use crate::{
-    devices::{serial::SerialKind, uart_16550, uart_cadence, uart_meson, uart_pl011},
+    devices::{serial::SerialKind, uart_16550, uart_cadence, uart_meson, uart_pl011, uart_tegra_tcu},
     dtb::{diag_uart_node, diag_uart_params, diag_uart_range, Fdt, FdtNode},
     memory::{RmmA, RmmArch},
 };
@@ -120,6 +121,24 @@ pub unsafe fn init_early(dtb: &Fdt<'_>) {
                     serial_port.init();
                 }
                 Some(SerialKind::Cadence(serial_port))
+            } else if compatible.compatible_with("nvidia,tegra186-combined-uart") {
+                // Tegra TCU: reg = <tx mailbox>, <rx mailbox>, <HSP block>; the firmware owns the setup.
+                let rx_phys = diag_uart_node(dtb).and_then(|node| {
+                    let region = node.reg()?.iter::<usize, usize>().nth(1)?.ok()?;
+                    crate::dtb::translate_mmio_address(dtb, &node, &region)
+                });
+                match rx_phys {
+                    Some(rx) => {
+                        let rx_virt = RmmA::phys_to_virt(PhysicalAddress::new(rx)).data();
+                        #[cfg(target_arch = "aarch64")]
+                        crate::arch::aarch64::device::serial::set_tcu_rx(rx_virt);
+                        Some(SerialKind::Tcu(uart_tegra_tcu::SerialPort::new(virt, rx_virt)))
+                    }
+                    None => {
+                        warn!("Tegra TCU node has no RX mailbox");
+                        None
+                    }
+                }
             } else if compatible.compatible_with("snps,dw-apb-uart") {
                 //TODO: get actual register size from device tree
                 let mut serial_port = uart_16550::SerialPort::<MmioPtr<u32>>::new(virt);

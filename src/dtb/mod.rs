@@ -729,7 +729,12 @@ pub fn get_interrupt(node: &FdtNode, idx: usize) -> Option<IrqCell> {
 }
 
 pub fn diag_uart_node<'a>(dtb: &Fdt<'a>) -> Option<FdtNode<'a>> {
-    Some(dtb.root().chosen().stdout()?.node)
+    if let Some(stdout) = dtb.root().chosen().stdout() {
+        return Some(stdout.node);
+    }
+    // Tegra firmware (NVIDIA UEFI) gives no stdout-path, only console=ttyTCU0 in bootargs:
+    // the console is the combined UART node.
+    dtb.find_compatible(&["nvidia,tegra186-combined-uart"])
 }
 
 pub fn diag_uart_params<'a>(dtb: &Fdt<'a>) -> Option<&'a str> {

@@ -18,6 +18,13 @@ static POLL_BASE: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUs
 static RAW_NS16550_U8_BASE: core::sync::atomic::AtomicUsize =
     core::sync::atomic::AtomicUsize::new(0);
 
+/// RX mailbox of the Tegra TCU console, polled from the timer tick (0 = none).
+static TCU_RX_BASE: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+pub(crate) fn set_tcu_rx(virt: usize) {
+    TCU_RX_BASE.store(virt, core::sync::atomic::Ordering::Release);
+}
+
 pub(crate) fn set_raw_ns16550_u8(virt: usize) {
     RAW_NS16550_U8_BASE.store(virt, core::sync::atomic::Ordering::Release);
 }
@@ -28,6 +35,10 @@ pub fn poll_rx(token: &mut CleanLockToken) {
     let base = POLL_BASE.load(core::sync::atomic::Ordering::Relaxed);
     if base != 0 {
         unsafe { crate::devices::uart_pl011::SerialPort::poll_raw(base, token) };
+    }
+    let rx = TCU_RX_BASE.load(core::sync::atomic::Ordering::Relaxed);
+    if rx != 0 {
+        unsafe { crate::devices::uart_tegra_tcu::SerialPort::poll_raw(rx, token) };
     }
 }
 
@@ -51,6 +62,11 @@ pub unsafe fn init(fdt: &Fdt<'_>) {
             error!("diagnostic serial port not found in devicetree");
             return;
         };
+        if TCU_RX_BASE.load(core::sync::atomic::Ordering::Relaxed) != 0 {
+            // Tegra TCU: the HSP mailbox interrupt is not enabled by the firmware; RX is polled from the timer tick.
+            info!("Tegra TCU console: RX polled from the timer tick");
+            return;
+        }
         let Some(irq) = get_interrupt(&node, 0) else {
             error!("diagnostic serial port interrupt not found: polling RX from the timer tick");
             if let crate::devices::serial::SerialKind::Pl011(p) = &*COM1.lock() {
