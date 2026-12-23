@@ -151,6 +151,15 @@ impl EventQueue {
                 token,
             );
 
+            if event.flags.is_empty() {
+                // Unregistering: events already queued for this registration must not be returned
+                // any more (POSIX epoll semantics; a user-space epoll layer such as tokio frees the
+                // object behind the event's data pointer after epoll_ctl(DEL), so a stale event is a
+                // use-after-free there).
+                let id = event.id;
+                self.queue.retain(|queued| queued.id != id, token);
+            }
+
             let flags = sync(RegKey { scheme, number }, token)?;
             if !flags.is_empty() {
                 trigger(scheme, number, flags, token);
@@ -235,6 +244,9 @@ pub fn register(
     if flags.is_empty() {
         entry.remove(&queue_key);
     } else {
+        // HashMap::insert keeps the OLD key when an equal one exists, and QueueKey equality ignores
+        // `data`: replace the key so a re-registration (epoll_ctl MOD) updates the data token.
+        entry.remove(&queue_key);
         entry.insert(queue_key, flags);
     }
 }
