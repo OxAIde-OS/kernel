@@ -734,10 +734,13 @@ pub fn diag_uart_node<'a>(dtb: &Fdt<'a>) -> Option<FdtNode<'a>> {
     }
     // Tegra firmware (NVIDIA UEFI) gives no stdout-path, only console=ttyTCU0 in bootargs:
     // the console is the combined UART node.
-    dtb.root().all_nodes().find(|node| {
-        node.property::<Compatible>()
-            .is_some_and(|c| c.compatible_with("nvidia,tegra186-combined-uart"))
-    })
+    dtb.root()
+        .all_nodes()
+        .map(|(_, node)| node)
+        .find(|node| {
+            node.property::<Compatible>()
+                .is_some_and(|c| c.compatible_with("nvidia,tegra186-combined-uart"))
+        })
 }
 
 pub fn diag_uart_params<'a>(dtb: &Fdt<'a>) -> Option<&'a str> {
