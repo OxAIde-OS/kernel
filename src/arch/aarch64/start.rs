@@ -191,8 +191,8 @@ fn bringup_halt() {
         core::arch::asm!("mrs {}, midr_el1", out(reg) midr);
         core::arch::asm!("mrs {}, mpidr_el1", out(reg) mpidr);
     }
-    let tx = crate::PHYS_OFFSET + 0x03c1_0000;
-    let rx = crate::PHYS_OFFSET + 0x0c16_8000;
+    let tx = crate::PHYS_OFFSET + 0x0c16_8000; // AON HSP shared mailbox 1 (Linux DT: tcu mbox-names "tx")
+    let rx = crate::PHYS_OFFSET + 0x03c1_0000; // top0 HSP shared mailbox 0 ("rx")
     let (txw, rxw) = unsafe {
         (
             core::ptr::read_volatile(tx as *const u32),

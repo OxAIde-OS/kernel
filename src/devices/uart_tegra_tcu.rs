@@ -87,7 +87,7 @@ impl SerialPort {
 /// Bring-up aid (remove once the console works): write straight to the Xavier NX TX mailbox through the
 /// bootloader's physmap, with no DT and no locks.
 pub fn early_puts(s: &str) {
-    let tx = crate::PHYS_OFFSET + 0x03c1_0000;
+    let tx = crate::PHYS_OFFSET + 0x0c16_8000; // AON HSP shared mailbox 1 (Linux DT: tcu mbox-names "tx")
     for chunk in s.as_bytes().chunks(3) {
         let mut word = FULL | FLUSH | ((chunk.len() as u32) << COUNT_SHIFT);
         for (i, &b) in chunk.iter().enumerate() {
