@@ -199,7 +199,7 @@ fn bringup_halt() {
             core::ptr::read_volatile(rx as *const u32),
         )
     };
-    let com1 = match &*crate::devices::serial::COM1.lock() {
+    let com1 = match &*crate::dtb::serial::COM1.lock() {
         crate::devices::serial::SerialKind::NotPresent => "none",
         crate::devices::serial::SerialKind::Tcu(_) => "tcu",
         _ => "other",
