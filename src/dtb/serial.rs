@@ -68,6 +68,16 @@ pub unsafe fn init_early(dtb: &Fdt<'_>) {
             return;
         }
 
+        crate::devices::uart_tegra_tcu::early_puts(if dtb.root().chosen().stdout().is_none() {
+            "I0 no stdout\r\n"
+        } else {
+            "I0 has stdout\r\n"
+        });
+        crate::devices::uart_tegra_tcu::early_puts(if diag_uart_range(dtb).is_none() {
+            "I1 no range\r\n"
+        } else {
+            "I1 range\r\n"
+        });
         if dtb.root().chosen().stdout().is_none() {
             if let Some(port) = tegra194_tcu(dtb) {
                 *COM1.lock() = SerialKind::Tcu(port);
