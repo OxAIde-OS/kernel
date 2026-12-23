@@ -490,6 +490,10 @@ pub(super) fn start_secondaries() {
         info!("CPU activation disabled by kernel configuration");
         return;
     }
+    if crate::dtb::bootarg_flag("nosmp") {
+        info!("CPU activation disabled by /chosen/bootargs (nosmp)");
+        return;
+    }
     let Some(resources) = BOOT_RESOURCES.get() else {
         return;
     };

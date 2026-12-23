@@ -24,6 +24,19 @@ use spin::once::Once;
 /// Represents the in-memory DTB (DeviceTree) binary.
 pub static DTB_BINARY: Once<&'static [u8]> = Once::new();
 
+/// True when `/chosen/bootargs` of the boot DTB contains `word` as a whitespace-separated word
+/// (U-Boot: `fdt addr ${fdtcontroladdr}; fdt set /chosen bootargs nosmp` before `bootefi`).
+pub fn bootarg_flag(word: &str) -> bool {
+    match global_dtb() {
+        Some(Ok(dtb)) => dtb
+            .root()
+            .chosen()
+            .bootargs()
+            .is_some_and(|args| args.split_whitespace().any(|w| w == word)),
+        _ => false,
+    }
+}
+
 pub fn global_dtb() -> Option<Result<Fdt<'static>, FdtError>> {
     let dtb = *DTB_BINARY.get()?;
     let data32 = unsafe { slice::from_raw_parts(dtb.as_ptr() as *const u32, dtb.len() / 4) };
