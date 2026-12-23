@@ -90,6 +90,8 @@ default = [
     "numa",
     # ai64-bringup: reset via PSCI ~10 s after a panic (board without a reset line)
     "panic_reset",
+    # ai64-bringup: stall diagnostics on the console (lost-wakeup / IPI hunt)
+    "hang_diag",
     "serial_debug",
     "self_modifying",
     "x86_kvm_pv",
