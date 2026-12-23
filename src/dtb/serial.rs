@@ -110,6 +110,17 @@ pub unsafe fn init_early(dtb: &Fdt<'_>) {
                     }
                     Some(SerialKind::Ns16550u32(serial_port))
                 }
+            } else if compatible.compatible_with("ti,am654-uart")
+                || compatible.compatible_with("ti,j721e-uart")
+            {
+                // TI K3 (AM654/J721E) UART: 8250 register layout with a 4-byte stride
+                // (reg-shift 2, 32-bit accesses). U-Boot already set the baud rate
+                // (48 MHz functional clock), so keep it.
+                let mut serial_port = uart_16550::SerialPort::<MmioPtr<u32>>::new(virt);
+                if !skip_init {
+                    serial_port.init_preserve_baud();
+                }
+                Some(SerialKind::Ns16550u32(serial_port))
             } else if compatible.compatible_with("xlnx,xuartps")
                 || compatible.compatible_with("cdns,uart-r1p12")
                 || compatible.compatible_with("cdns,uart-r1p8")
