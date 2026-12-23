@@ -242,6 +242,8 @@ pub(crate) fn handle(hwirq: u32, raw_iar: u32, token: &mut CleanLockToken) -> bo
     if cpu_id == crate::cpu_set::LogicalCpuId::BSP {
         timeout::trigger(token);
         super::serial::poll_rx(token);
+        #[cfg(feature = "panic_reset")]
+        bringup_deadline();
 
         if let Ok(irq) = u8::try_from(config.virq) {
             irq_trigger(irq, token);
@@ -332,5 +334,25 @@ fn heartbeat(cpu_id: crate::cpu_set::LogicalCpuId) {
             "  cpu {} now (GIC banked): ISENABLER0={:#x} ISPENDR0={:#x} ISACTIVER0={:#x} SPENDSGIR0={:#x} RPR={:#x} HPPIR={:#x} PMR={:#x} GICC_CTLR={:#x} SPI ISPENDR1={:#x} ISACTIVER1={:#x} CNTV_CTL={:#x}\n",
             cpu_id, g[0], g[1], g[2], g[3], g[4], g[5], g[6], g[7], g[8], g[9], ctl
         ));
+    }
+}
+
+/// Bring-up safety net: PSCI SYSTEM_RESET about 5 minutes after the first timer tick, so a run that
+/// reaches userspace (or hangs with the timer alive) returns the board to its default boot by itself.
+#[cfg(feature = "panic_reset")]
+fn bringup_deadline() {
+    use core::sync::atomic::{AtomicU64, Ordering};
+    static DEADLINE: AtomicU64 = AtomicU64::new(0);
+    let (now, freq): (u64, u64);
+    unsafe {
+        core::arch::asm!("mrs {}, cntpct_el0", out(reg) now);
+        core::arch::asm!("mrs {}, cntfrq_el0", out(reg) freq);
+    }
+    let dl = DEADLINE.load(Ordering::Relaxed);
+    if dl == 0 {
+        DEADLINE.store(now + 300 * freq, Ordering::Relaxed);
+    } else if now > dl {
+        crate::devices::uart_tegra_tcu::early_puts("bringup deadline: PSCI SYSTEM_RESET\r\n");
+        let _ = super::psci::system_reset();
     }
 }
