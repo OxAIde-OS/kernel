@@ -119,7 +119,7 @@ unsafe extern "C" fn start(args_ptr: *const KernelArgs) -> ! {
                     for _ in 0..depth {
                         p(" ");
                     }
-                    p(node.name);
+                    p(node.name());
                     p("\r\n");
                 }
             }

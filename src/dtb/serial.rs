@@ -240,9 +240,9 @@ fn tegra194_tcu(dtb: &Fdt<'_>) -> Option<uart_tegra_tcu::SerialPort> {
     dbg(if node.is_some() { "T1 node\r\n" } else { "T1 no tcu node\r\n" });
     if node.is_none() {
         for (_, n) in dtb.root().all_nodes() {
-            if n.name.contains("serial") || n.name.contains("tcu") || n.name.contains("hsp") || n.name.contains("uart") {
+            if n.name().contains("serial") || n.name().contains("tcu") || n.name().contains("hsp") || n.name().contains("uart") {
                 dbg("T? ");
-                dbg(n.name);
+                dbg(n.name());
                 dbg("\r\n");
             }
         }
