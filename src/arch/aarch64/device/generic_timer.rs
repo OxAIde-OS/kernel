@@ -337,7 +337,7 @@ fn heartbeat(cpu_id: crate::cpu_set::LogicalCpuId) {
     }
 }
 
-/// Bring-up safety net: PSCI SYSTEM_RESET about 5 minutes after the first timer tick, so a run that
+/// Bring-up safety net: PSCI SYSTEM_RESET about 15 minutes after the first timer tick, so a run that
 /// reaches userspace (or hangs with the timer alive) returns the board to its default boot by itself.
 #[cfg(feature = "panic_reset")]
 fn bringup_deadline() {
@@ -350,7 +350,7 @@ fn bringup_deadline() {
     }
     let dl = DEADLINE.load(Ordering::Relaxed);
     if dl == 0 {
-        DEADLINE.store(now + 300 * freq, Ordering::Relaxed);
+        DEADLINE.store(now + 900 * freq, Ordering::Relaxed);
     } else if now > dl {
         crate::devices::uart_tegra_tcu::early_puts("bringup deadline: PSCI SYSTEM_RESET\r\n");
         let _ = super::psci::system_reset();
