@@ -83,3 +83,16 @@ impl SerialPort {
         unsafe { Self::poll_raw(self.rx, token) }
     }
 }
+
+/// Bring-up aid (remove once the console works): write straight to the Xavier NX TX mailbox through the
+/// bootloader's physmap, with no DT and no locks.
+pub fn early_puts(s: &str) {
+    let tx = crate::PHYS_OFFSET + 0x03c1_0000;
+    for chunk in s.as_bytes().chunks(3) {
+        let mut word = FULL | FLUSH | ((chunk.len() as u32) << COUNT_SHIFT);
+        for (i, &b) in chunk.iter().enumerate() {
+            word |= (b as u32) << (8 * i);
+        }
+        SerialPort::send_word(tx, word);
+    }
+}

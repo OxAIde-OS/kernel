@@ -74,8 +74,10 @@ extern "C" fn kstart() {
 /// The entry to Rust, all things must be initialized
 unsafe extern "C" fn start(args_ptr: *const KernelArgs) -> ! {
     unsafe {
+        crate::devices::uart_tegra_tcu::early_puts("\r\nK0 kernel entry\r\n");
         let bootstrap = {
             let args = args_ptr.read();
+            crate::devices::uart_tegra_tcu::early_puts("K1 args read\r\n");
 
             // Set up graphical debug
             graphical_debug::init(args.env());
@@ -92,10 +94,18 @@ unsafe extern "C" fn start(args_ptr: *const KernelArgs) -> ! {
             };
 
             let dtb_res = args.dtb();
+            crate::devices::uart_tegra_tcu::early_puts(if dtb_res.is_ok() { "K2 dtb ok\r\n" } else { "K2 dtb ERR\r\n" });
 
             // Try to find serial port prior to logging
             if let Ok((dtb, _)) = &dtb_res {
                 dtb::serial::init_early(dtb);
+                crate::devices::uart_tegra_tcu::early_puts(
+                    if matches!(*dtb::serial::COM1.lock(), crate::devices::serial::SerialKind::Tcu(_)) {
+                        "K3 COM1=TCU\r\n"
+                    } else {
+                        "K3 COM1 not TCU\r\n"
+                    },
+                );
             }
 
             info!("Redox OS starting...");
