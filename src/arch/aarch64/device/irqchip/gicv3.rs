@@ -387,7 +387,9 @@ pub(crate) fn send_sgi(sgi: u8, target_mask: Option<u8>) -> Result<()> {
     if sgi >= 16 || !active() {
         return Err(Error::new(EINVAL));
     }
-    unsafe { asm!("dsb ishst", options(nostack, preserves_flags)) };
+    // ICC_SGI1R_EL1 is a system register: not ordered after earlier Normal-memory stores, so
+    // complete all prior accesses (request flag, wake-up queue) before the SGI can be taken.
+    unsafe { asm!("dsb ish", options(nostack, preserves_flags)) };
     let sgi1r = |aff: u64, list: u64, rs: u64, irm: u64| -> u64 {
         let (aff1, aff2, aff3) = ((aff >> 8) & 0xff, (aff >> 16) & 0xff, (aff >> 24) & 0xff);
         list | (aff1 << 16) | ((sgi as u64) << 24) | (aff2 << 32) | (irm << 40) | (rs << 44) | (aff3 << 48)
@@ -557,6 +559,8 @@ impl GicV3CpuIf {
         unsafe {
             let mut irq: usize;
             asm!("mrs {}, icc_iar1_el1", out(reg) irq);
+            // The handler's loads must not be satisfied before the acknowledge.
+            asm!("isb", options(nostack, preserves_flags));
             // INTID is bits 23:0; 1020..1023 are spurious and are filtered by the caller.
             irq &= 0xff_ffff;
             irq as u32
