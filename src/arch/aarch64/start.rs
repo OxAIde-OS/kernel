@@ -151,6 +151,9 @@ unsafe extern "C" fn start(args_ptr: *const KernelArgs) -> ! {
                 }
             }
 
+            #[cfg(feature = "bringup_halt")]
+            bringup_halt();
+
             args.bootstrap()
         };
 
@@ -175,4 +178,53 @@ pub struct KernelArgsAp {
 #[allow(unused)]
 pub unsafe extern "C" fn kstart_ap(_args_ptr: *const KernelArgsAp) -> ! {
     loop {}
+}
+
+/// Jetson bring-up: show diagnostics on the framebuffer log, hold ~90 s, then PSCI SYSTEM_RESET.
+#[cfg(feature = "bringup_halt")]
+fn bringup_halt() {
+    let (mair, sctlr, el, midr, mpidr): (u64, u64, u64, u64, u64);
+    unsafe {
+        core::arch::asm!("mrs {}, mair_el1", out(reg) mair);
+        core::arch::asm!("mrs {}, sctlr_el1", out(reg) sctlr);
+        core::arch::asm!("mrs {}, CurrentEL", out(reg) el);
+        core::arch::asm!("mrs {}, midr_el1", out(reg) midr);
+        core::arch::asm!("mrs {}, mpidr_el1", out(reg) mpidr);
+    }
+    let tx = crate::PHYS_OFFSET + 0x03c1_0000;
+    let rx = crate::PHYS_OFFSET + 0x0c16_8000;
+    let (txw, rxw) = unsafe {
+        (
+            core::ptr::read_volatile(tx as *const u32),
+            core::ptr::read_volatile(rx as *const u32),
+        )
+    };
+    let com1 = match &*crate::devices::serial::COM1.lock() {
+        crate::devices::serial::SerialKind::NotPresent => "none",
+        crate::devices::serial::SerialKind::Tcu(_) => "tcu",
+        _ => "other",
+    };
+    println!("JETSON: MAIR={:#x} SCTLR={:#x} EL={:#x} MIDR={:#x} MPIDR={:#x}", mair, sctlr, el, midr, mpidr);
+    println!("JETSON: TXmbox={:#010x} RXmbox={:#010x} COM1={}", txw, rxw, com1);
+    // Try the raw write again with the kernel's own page tables and report what the mailbox looks like after.
+    crate::devices::uart_tegra_tcu::early_puts("K4 bringup_halt\r\n");
+    let txw2 = unsafe { core::ptr::read_volatile(tx as *const u32) };
+    println!("JETSON: TXmbox after write={:#010x}", txw2);
+    let (freq, start): (u64, u64);
+    unsafe {
+        core::arch::asm!("mrs {}, cntfrq_el0", out(reg) freq);
+        core::arch::asm!("mrs {}, cntpct_el0", out(reg) start);
+    }
+    loop {
+        let now: u64;
+        unsafe { core::arch::asm!("mrs {}, cntpct_el0", out(reg) now) };
+        if now.wrapping_sub(start) > freq.saturating_mul(90) {
+            break;
+        }
+        core::hint::spin_loop();
+    }
+    let _ = crate::arch::device::psci::system_reset();
+    loop {
+        core::hint::spin_loop();
+    }
 }

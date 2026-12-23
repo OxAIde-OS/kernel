@@ -89,6 +89,7 @@ default = [
     "multi_core",
     "numa",
     "panic_reset",
+    "bringup_halt",
     "serial_debug",
     "self_modifying",
     "x86_kvm_pv",
@@ -99,6 +100,8 @@ default = [
 
 # aarch64 bring-up: PSCI SYSTEM_RESET ~10 s after a kernel panic.
 panic_reset = []
+# Jetson bring-up: print diagnostics, hold 90 s, reset (temporary).
+bringup_halt = []
 
 # Activates some limited code-overwriting optimizations, based on CPU features.
 self_modifying = []
