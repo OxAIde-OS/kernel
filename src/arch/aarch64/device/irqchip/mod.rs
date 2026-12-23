@@ -58,7 +58,9 @@ pub(crate) fn init_ap() -> syscall::Result<()> {
     }
     // Secondary CPU activation currently supports the memory-mapped GICv2
     // interface. GICv3 remains on the safe single-CPU fallback path.
-    if gic::active() {
+    if gicv3::active() {
+        gicv3::init_ap()
+    } else if gic::active() {
         gic::init_current_cpu()?;
         gic::current_cpu_target_mask()
             .map(|_| ())
@@ -73,6 +75,9 @@ pub(crate) fn cpu_capacity() -> Option<usize> {
     if irq_bcm2836::active() {
         return Some(4);
     }
+    if gicv3::active() {
+        return gicv3::cpu_capacity();
+    }
     gic::cpu_capacity()
 }
 
@@ -86,12 +91,17 @@ pub(crate) fn current_cpu_target_mask() -> Option<u8> {
             .store(mask, core::sync::atomic::Ordering::Release);
         return Some(mask);
     }
+    if gicv3::active() {
+        return gicv3::current_cpu_target_mask();
+    }
     gic::active().then(gic::current_cpu_target_mask).flatten()
 }
 
 pub(crate) fn enable_local_irq(hwirq: u32) -> syscall::Result<()> {
     if irq_bcm2836::active() {
         irq_bcm2836::enable_local_irq(hwirq)
+    } else if gicv3::active() {
+        gicv3::enable_local_irq(hwirq)
     } else if gic::active() {
         gic::enable_local_irq(hwirq)
     } else {
@@ -132,6 +142,9 @@ pub(crate) fn end_root(raw_iar: u32) {
 pub(crate) fn send_sgi(sgi: u8, target_mask: Option<u8>) -> syscall::Result<()> {
     if irq_bcm2836::active() {
         return irq_bcm2836::send_ipi(sgi, target_mask);
+    }
+    if gicv3::active() {
+        return gicv3::send_sgi(sgi, target_mask);
     }
     gic::send_sgi(sgi, target_mask)
 }
