@@ -68,7 +68,7 @@ pub unsafe fn init_early(dtb: &Fdt<'_>) {
             return;
         }
 
-        if diag_uart_range(dtb).is_none() {
+        if dtb.root().chosen().stdout().is_none() {
             if let Some(port) = tegra194_tcu(dtb) {
                 *COM1.lock() = SerialKind::Tcu(port);
                 return;
