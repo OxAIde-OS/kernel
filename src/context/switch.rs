@@ -1202,9 +1202,18 @@ fn try_direct_switch_back(
     schedule_time: u128,
     token: &mut CleanLockToken,
 ) -> bool {
+    #[cfg(all(target_arch = "aarch64", feature = "tick_watch"))]
+    let mut sw = crate::arch::misc::StallWatch::start(3);
     loop {
         if let Some(switched) = try_direct_switch_back_once(percpu, schedule_time, token) {
             return switched;
+        }
+        #[cfg(all(target_arch = "aarch64", feature = "tick_watch"))]
+        if sw.stalled() {
+            crate::arch::device::serial::raw_print(format_args!(
+                "DIRECT SWITCH-BACK STALL cpu {}\n",
+                crate::cpu_id()
+            ));
         }
         // The address space was busy. Giving up here is wrong: the current
         // context may be one we direct-switched into that has just blocked

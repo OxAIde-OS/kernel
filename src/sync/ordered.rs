@@ -871,14 +871,14 @@ impl<L: Level, T> Drop for ArcRwLockWriteGuard<L, T> {
 pub fn check_no_locks(_: LockToken<'_, L0>) {}
 
 
-#[cfg(all(target_arch = "aarch64", feature = "hang_diag"))]
+#[cfg(all(target_arch = "aarch64", any(feature = "hang_diag", feature = "tick_watch")))]
 type SpinWatch = crate::arch::misc::StallWatch;
-#[cfg(not(all(target_arch = "aarch64", feature = "hang_diag")))]
+#[cfg(not(all(target_arch = "aarch64", any(feature = "hang_diag", feature = "tick_watch"))))]
 type SpinWatch = ();
 
 #[inline(always)]
 fn new_spin_watch() -> SpinWatch {
-    #[cfg(all(target_arch = "aarch64", feature = "hang_diag"))]
+    #[cfg(all(target_arch = "aarch64", any(feature = "hang_diag", feature = "tick_watch")))]
     {
         crate::arch::misc::StallWatch::start(3)
     }
@@ -889,6 +889,17 @@ fn new_spin_watch() -> SpinWatch {
 fn spin_check(_w: &mut SpinWatch, _what: &str, _loc: &core::panic::Location<'_>, _hold: &HoldInfo) {
     #[cfg(all(target_arch = "aarch64", feature = "hang_diag"))]
     PercpuBlock::current().set_crumb(6, _loc.line());
+    #[cfg(all(target_arch = "aarch64", feature = "tick_watch", not(feature = "hang_diag")))]
+    if _w.stalled() {
+        crate::arch::device::serial::raw_print(format_args!(
+            "LOCK SPIN STALL cpu {} in {} called from {}:{}\n",
+            crate::cpu_id(),
+            _what,
+            _loc.file(),
+            _loc.line()
+        ));
+        crate::arch::device::irqchip::gicv3::dump_state_raw();
+    }
     #[cfg(all(target_arch = "aarch64", feature = "hang_diag"))]
     if _w.stalled() {
         crate::arch::device::serial::raw_print(format_args!(

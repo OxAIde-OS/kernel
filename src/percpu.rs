@@ -125,6 +125,8 @@ pub fn shootdown_tlb_ipi(target: Option<LogicalCpuId>) {
             warn!("Trying to TLB shootdown a CPU that doesn't exist or isn't initialized.");
             return;
         };
+        #[cfg(all(target_arch = "aarch64", feature = "tick_watch"))]
+        let mut sw = crate::arch::misc::StallWatch::start(3);
         #[expect(clippy::bool_comparison)]
         while percpublock
             .wants_tlb_shootdown
@@ -134,6 +136,14 @@ pub fn shootdown_tlb_ipi(target: Option<LogicalCpuId>) {
             // Load is faster than CAS or on x86, LOCK BTS
             while percpublock.wants_tlb_shootdown.load(Ordering::Relaxed) == true {
                 my_percpublock.maybe_handle_tlb_shootdown();
+                #[cfg(all(target_arch = "aarch64", feature = "tick_watch"))]
+                if sw.stalled() {
+                    crate::arch::device::serial::raw_print(format_args!(
+                        "TLB SHOOTDOWN STALL: cpu {} waits for cpu {} (flag still set)\n",
+                        my_percpublock.cpu_id, target
+                    ));
+                    crate::arch::device::irqchip::gicv3::dump_state_raw();
+                }
                 core::hint::spin_loop();
             }
         }
