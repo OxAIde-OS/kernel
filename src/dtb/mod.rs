@@ -739,7 +739,10 @@ pub fn diag_uart_node<'a>(dtb: &Fdt<'a>) -> Option<FdtNode<'a>> {
         .map(|(_, node)| node)
         .find(|node| {
             node.property::<Compatible>()
-                .is_some_and(|c| c.compatible_with("nvidia,tegra186-combined-uart"))
+                .is_some_and(|c| {
+                    c.compatible_with("nvidia,tegra186-combined-uart")
+                        || c.compatible_with("nvidia,tegra194-tcu")
+                })
         })
 }
 

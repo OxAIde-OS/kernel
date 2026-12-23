@@ -89,7 +89,6 @@ default = [
     "multi_core",
     "numa",
     "panic_reset",
-    "bringup_halt",
     "serial_debug",
     "self_modifying",
     "x86_kvm_pv",

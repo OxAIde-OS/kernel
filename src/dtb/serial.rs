@@ -68,6 +68,13 @@ pub unsafe fn init_early(dtb: &Fdt<'_>) {
             return;
         }
 
+        if diag_uart_range(dtb).is_none() {
+            if let Some(port) = tegra194_tcu(dtb) {
+                *COM1.lock() = SerialKind::Tcu(port);
+                return;
+            }
+        }
+
         if let Some((phys, size, skip_init, cts, compatible)) = diag_uart_range(dtb) {
             let virt = RmmA::phys_to_virt(phys).data();
             let reg_io_width = diag_uart_node(dtb)
@@ -216,4 +223,44 @@ pub unsafe fn init_early(dtb: &Fdt<'_>) {
             }
         }
     }
+}
+
+/// Tegra194 TCU (no `reg`): `mboxes` name two HSP shared mailboxes ("rx"/"tx"), each as <&hsp type index>
+/// where bit 31 of the index marks the transmit direction. Shared mailbox N sits at HSP base + 0x10000 + N * 0x8000.
+fn tegra194_tcu(dtb: &Fdt<'_>) -> Option<uart_tegra_tcu::SerialPort> {
+    let node = dtb
+        .root()
+        .all_nodes()
+        .map(|(_, n)| n)
+        .find(|n| {
+            n.property::<fdt::properties::Compatible>()
+                .is_some_and(|c| c.compatible_with("nvidia,tegra194-tcu"))
+        })?;
+    let names = node.raw_property("mbox-names")?.as_value::<StringList>().ok()?;
+    let mut cells = node
+        .raw_property("mboxes")?
+        .value
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| u32::from_be_bytes(*c));
+    let (mut tx, mut rx) = (None, None);
+    for name in names {
+        let hsp = dtb.root().resolve_phandle(PHandle::new(cells.next()?))?;
+        let _ty = cells.next()?;
+        let index = cells.next()? & 0x7fff_ffff;
+        let region = hsp.reg()?.iter::<usize, usize>().next()?.ok()?;
+        let base = crate::dtb::translate_mmio_address(dtb, &hsp, &region)?;
+        let phys = base + 0x10000 + index as usize * 0x8000;
+        let virt = RmmA::phys_to_virt(PhysicalAddress::new(phys)).data();
+        match name {
+            "tx" => tx = Some(virt),
+            "rx" => rx = Some(virt),
+            _ => {}
+        }
+    }
+    let (tx, rx) = (tx?, rx?);
+    #[cfg(target_arch = "aarch64")]
+    crate::arch::aarch64::device::serial::set_tcu_rx(rx);
+    Some(uart_tegra_tcu::SerialPort::new(tx, rx))
 }
