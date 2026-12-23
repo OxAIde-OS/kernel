@@ -215,6 +215,8 @@ pub(crate) fn handle(hwirq: u32, raw_iar: u32, token: &mut CleanLockToken) -> bo
     let cpu_id = crate::cpu_id();
     #[cfg(feature = "hang_diag")]
     heartbeat(cpu_id);
+    #[cfg(all(feature = "tick_watch", not(feature = "hang_diag")))]
+    tick_watch(cpu_id);
 
     if cpu_id == crate::cpu_set::LogicalCpuId::BSP {
         *time::OFFSET.write(token.token()) += config.clk_freq as u128;
@@ -249,6 +251,41 @@ pub(crate) fn handle(hwirq: u32, raw_iar: u32, token: &mut CleanLockToken) -> bo
     }
     context::switch::tick(token);
     true
+}
+
+/// Light-weight stall detector (feature `tick_watch`, for when hang_diag changes the timing too
+/// much): each tick stamps this CPU; if another CPU has not ticked for 3 s, print the tick ages,
+/// the TLB-shootdown flags and the GICv3 pending/active state once, lock-free.
+#[cfg(all(feature = "tick_watch", not(feature = "hang_diag")))]
+fn tick_watch(cpu_id: crate::cpu_set::LogicalCpuId) {
+    use core::sync::atomic::{AtomicBool, Ordering};
+    static REPORTED: AtomicBool = AtomicBool::new(false);
+    let now = unsafe { control_regs::cntvct_el0() };
+    let freq = u64::from(unsafe { control_regs::cntfrq_el0() }).max(1);
+    crate::percpu::PercpuBlock::current().last_tick.store(now, Ordering::Relaxed);
+    if REPORTED.load(Ordering::Relaxed) {
+        return;
+    }
+    let mut stale = false;
+    for blk in crate::percpu::all_percpu_blocks() {
+        let t = blk.last_tick.load(Ordering::Relaxed);
+        if blk.cpu_id != cpu_id && t != 0 && now.saturating_sub(t) > freq * 3 {
+            stale = true;
+        }
+    }
+    if stale && !REPORTED.swap(true, Ordering::AcqRel) {
+        super::serial::raw_print(format_args!("\nTICK-WATCH: cpu {} sees a CPU without ticks for 3 s\n", cpu_id));
+        for blk in crate::percpu::all_percpu_blocks() {
+            let t = blk.last_tick.load(Ordering::Relaxed);
+            super::serial::raw_print(format_args!(
+                "  cpu {}: last tick {} ms ago, wants_shootdown={}\n",
+                blk.cpu_id,
+                now.saturating_sub(t) * 1000 / freq,
+                blk.wants_tlb_shootdown.load(Ordering::Relaxed)
+            ));
+        }
+        super::irqchip::gicv3::dump_state_raw();
+    }
 }
 
 #[cfg(feature = "hang_diag")]

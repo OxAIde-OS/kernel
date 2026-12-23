@@ -102,6 +102,8 @@ default = [
 
 # aarch64: PSCI SYSTEM_RESET about 10 s after a kernel panic
 panic_reset = []
+# aarch64: light stall detector on the tick (prints GICv3 state when a CPU stops ticking)
+tick_watch = []
 
 # Activates some limited code-overwriting optimizations, based on CPU features.
 self_modifying = []

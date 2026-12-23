@@ -206,6 +206,9 @@ impl GicV3 {
 static GICRS: Once<Vec<(usize, usize)>> = Once::new();
 /// True once the native (DT, redistributor-based) GICv3 driver is active.
 static NATIVE: AtomicBool = AtomicBool::new(false);
+/// Physical address of the distributor (diagnostics).
+#[cfg(feature = "tick_watch")]
+static GICD_PHYS: AtomicUsize = AtomicUsize::new(0);
 
 /// SGI routing: a CPU's `gic_target_mask` is a single bit (1 << n); `ROUTE[n]` is its affinity
 /// (Aff3.Aff2.Aff1.Aff0). Eight CPUs at most.
@@ -273,6 +276,62 @@ fn redist_init_current() -> bool {
     sgi_write(rd, GICR_ISENABLER0, 0xffff);
     info!("gicv3: redistributor at {:#x} awake (affinity {:#x})", rd, mpidr_affinity());
     true
+}
+
+/// Diagnostic (feature `tick_watch`): print the interrupt state of every redistributor and the
+/// distributor's non-zero enable/pending/active words through the lock-free UART path.
+#[cfg(feature = "tick_watch")]
+pub(crate) fn dump_state_raw() {
+    use super::super::serial::raw_print;
+    const GICD_ISENABLER: usize = 0x100;
+    const GICD_ISPENDR: usize = 0x200;
+    const GICD_ISACTIVER: usize = 0x300;
+    const GICR_ISPENDR0: usize = 0x200;
+    const GICR_ISACTIVER0: usize = 0x300;
+    let Some(regions) = GICRS.get() else { return };
+    for &(phys, len) in regions {
+        let base = crate::PHYS_OFFSET + phys;
+        let mut off = 0usize;
+        while off + GICR_SGI_FRAME + 0x10000 <= len {
+            let rd = base + off;
+            let (lo, hi) = unsafe { (rd32(rd + GICR_TYPER), rd32(rd + GICR_TYPER + 4)) };
+            let typer = (hi as u64) << 32 | lo as u64;
+            let sgi = rd + GICR_SGI_FRAME;
+            unsafe {
+                raw_print(format_args!(
+                    "  gicr aff {:#x}: ISENABLER0={:#x} ISPENDR0={:#x} ISACTIVER0={:#x} WAKER={:#x}\n",
+                    typer >> 32,
+                    rd32(sgi + GICR_ISENABLER0),
+                    rd32(sgi + GICR_ISPENDR0),
+                    rd32(sgi + GICR_ISACTIVER0),
+                    rd32(rd + GICR_WAKER)
+                ));
+            }
+            if typer & (1 << 4) != 0 {
+                break;
+            }
+            off += if typer & (1 << 1) != 0 { 0x40000 } else { 0x20000 };
+        }
+    }
+    // GICD base is the one the BSP initialised (every CPU shares it).
+    let gicd = crate::PHYS_OFFSET + GICD_PHYS.load(Ordering::Relaxed);
+    if gicd != crate::PHYS_OFFSET {
+        for w in 1..8usize {
+            let (e, p, a) = unsafe {
+                (
+                    rd32(gicd + GICD_ISENABLER + w * 4),
+                    rd32(gicd + GICD_ISPENDR + w * 4),
+                    rd32(gicd + GICD_ISACTIVER + w * 4),
+                )
+            };
+            if e | p | a != 0 {
+                raw_print(format_args!(
+                    "  gicd word {} (INTID {}..): ISENABLER={:#x} ISPENDR={:#x} ISACTIVER={:#x}\n",
+                    w, w * 32, e, p, a
+                ));
+            }
+        }
+    }
 }
 
 /// Give the calling CPU its SGI target bit (once) and remember its affinity.
@@ -373,6 +432,8 @@ impl InterruptController for GicV3 {
         let native = !self.gicrs.is_empty();
         if native {
             GICRS.call_once(|| self.gicrs.clone());
+            #[cfg(feature = "tick_watch")]
+            GICD_PHYS.store(self.gic_dist_if.address - crate::PHYS_OFFSET, Ordering::Relaxed);
             unsafe { self.dist_init() };
             if !self.redist_init_current() {
                 error!("gicv3: no redistributor for this CPU (MPIDR {:#x})", mpidr_affinity());
