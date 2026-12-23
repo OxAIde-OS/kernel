@@ -67,6 +67,13 @@ impl GicV3 {
             }
         }
 
+        if self.gicrs.is_empty() && self.gic_dist_if.address != 0 {
+            // No redistributor entries: keep the legacy distributor init this path always did
+            // (then fail below, as before).
+            let addr = self.gic_dist_if.address;
+            unsafe { self.gic_dist_if.init(addr) };
+        }
+
         if self.gic_dist_if.address == 0 || self.gicrs.is_empty() {
             Err(Error::new(EINVAL))
         } else {
