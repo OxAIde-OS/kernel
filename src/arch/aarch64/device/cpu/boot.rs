@@ -32,6 +32,9 @@ const STATE_FAILED: u32 = 5;
 const STATE_ABORTED: u32 = 6;
 const STATE_BAD_ENTRY_EL: u32 = 7;
 const STATE_ARGS_INVALID: u32 = 8;
+// Bring-up diagnostics: what a secondary saw when it rejected its boot arguments.
+static OBSERVED_MPIDR: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static OBSERVED_ARGS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 const STATE_PERCPU_INVALID: u32 = 9;
 const BOOT_TIMEOUT_SECONDS: u64 = 2;
 const TCR_SH0_SHIFT: u32 = 12;
@@ -604,6 +607,12 @@ pub(super) fn start_secondaries() {
                 }
                 STATE_ARGS_INVALID => {
                     error!(
+                        "CPU logical {}: observed MPIDR={:#x} ok-bits(magic,virt,state)={:#b}",
+                        slot.logical_id,
+                        OBSERVED_MPIDR.load(Ordering::Relaxed),
+                        OBSERVED_ARGS.load(Ordering::Relaxed)
+                    );
+                    error!(
                         "CPU logical {}: boot arguments invalid after trampoline",
                         slot.logical_id
                     );
@@ -716,6 +725,13 @@ unsafe extern "C" fn secondary_start(args_ptr: *const BootArgs) -> ! {
         || args.mpidr != mpidr
         || args.state.load(Ordering::Acquire) != STATE_STARTING
     {
+        OBSERVED_MPIDR.store(mpidr, Ordering::Relaxed);
+        OBSERVED_ARGS.store(
+            (u64::from(args.magic == BOOT_MAGIC) << 2)
+                | (u64::from(args.args_virt == args_ptr as u64) << 1)
+                | u64::from(args.state.load(Ordering::Acquire) == STATE_STARTING),
+            Ordering::Relaxed,
+        );
         args.state.store(STATE_ARGS_INVALID, Ordering::Release);
         unsafe { asm!("sev", options(nostack)) };
         park();
