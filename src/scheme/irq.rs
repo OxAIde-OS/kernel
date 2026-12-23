@@ -62,6 +62,11 @@ const INO_PHANDLE: u64 = 0x8003_0000_0000_0000;
 pub fn irq_trigger(irq: u8, token: &mut CleanLockToken) {
     #[cfg(feature = "irq_trace")]
     crate::irq_trace::record(2, irq as u32);
+    // Interrupts above the table (e.g. the J721E UART, SPI 192 = INTID 224) have no
+    // userspace handles; the kernel's own handler already dealt with them.
+    if irq as usize >= TOTAL_IRQ_COUNT as usize {
+        return;
+    }
     COUNTS.lock()[irq as usize] += 1;
     let fds: SmallVec<[usize; 8]> = {
         HANDLES
