@@ -25,6 +25,29 @@ use crate::{
     syscall::{self, usercopy::UserSliceRo},
 };
 
+/// Optional (feature `panic_reset`, aarch64): after the panic text is out, wait ~10 s on the
+/// generic counter and ask PSCI for SYSTEM_RESET so a board without a reset line comes back
+/// by itself (U-Boot bring-up). Falls through to the normal halt if PSCI fails.
+#[cfg(all(feature = "panic_reset", target_arch = "aarch64"))]
+fn panic_reset_after_delay() {
+    unsafe {
+        let (freq, start): (u64, u64);
+        core::arch::asm!("mrs {}, cntfrq_el0", out(reg) freq);
+        core::arch::asm!("mrs {}, cntpct_el0", out(reg) start);
+        loop {
+            let now: u64;
+            core::arch::asm!("mrs {}, cntpct_el0", out(reg) now);
+            if now.wrapping_sub(start) >= freq * 10 {
+                break;
+            }
+        }
+    }
+    println!("panic_reset: PSCI SYSTEM_RESET");
+    let _ = crate::arch::device::psci::system_reset();
+}
+#[cfg(not(all(feature = "panic_reset", target_arch = "aarch64")))]
+fn panic_reset_after_delay() {}
+
 /// Required to handle panics
 #[cfg(not(test))]
 #[panic_handler]
@@ -47,6 +70,7 @@ fn panic_handler_inner(info: &PanicInfo) -> ! {
         println!("CPU {}, CID <none>", cpu_id());
 
         println!("HALT");
+        panic_reset_after_delay();
         loop {
             unsafe {
                 interrupt::halt();
@@ -71,6 +95,7 @@ fn panic_handler_inner(info: &PanicInfo) -> ! {
     }
 
     println!("HALT");
+    panic_reset_after_delay();
     loop {
         unsafe {
             interrupt::halt();
