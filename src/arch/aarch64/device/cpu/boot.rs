@@ -722,7 +722,6 @@ unsafe extern "C" fn secondary_start(args_ptr: *const BootArgs) -> ! {
     let mpidr = unsafe { control_regs::mpidr() } & MPIDR_HWID_MASK;
     if args.magic != BOOT_MAGIC
         || args.args_virt != args_ptr as u64
-        || args.mpidr != mpidr
         || args.state.load(Ordering::Acquire) != STATE_STARTING
     {
         OBSERVED_MPIDR.store(mpidr, Ordering::Relaxed);
@@ -735,6 +734,12 @@ unsafe extern "C" fn secondary_start(args_ptr: *const BootArgs) -> ! {
         args.state.store(STATE_ARGS_INVALID, Ordering::Release);
         unsafe { asm!("sev", options(nostack)) };
         park();
+    }
+
+    if args.mpidr != mpidr {
+        // Firmware PSCI target numbering need not equal MPIDR_EL1 (Xavier NX: CPU_ON 0x100 starts the core
+        // that reads back MPIDR 0x2). The boot slot is identified by the context id, so just record it.
+        OBSERVED_MPIDR.store(mpidr, Ordering::Relaxed);
     }
 
     if crate::percpu::PercpuBlock::current().cpu_id != logical_id {
