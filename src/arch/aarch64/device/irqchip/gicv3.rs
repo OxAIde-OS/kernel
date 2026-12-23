@@ -1,5 +1,9 @@
 use alloc::vec::Vec;
-use core::arch::asm;
+use core::{
+    arch::asm,
+    sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+};
+use spin::Once;
 
 use super::{gic::GicDistIf, InterruptController};
 use crate::{
@@ -185,65 +189,169 @@ impl GicV3 {
         }
     }
 
-    /// Virtual address of the redistributor RD frame whose affinity matches the calling CPU.
     fn current_redist(&self) -> Option<usize> {
-        let want = mpidr_affinity();
-        for &(phys, len) in &self.gicrs {
-            let base = crate::PHYS_OFFSET + phys;
-            let mut off = 0usize;
-            while off + GICR_SGI_FRAME + 0x10000 <= len {
-                let rd = base + off;
-                let (lo, hi) = unsafe { (rd32(rd + GICR_TYPER), rd32(rd + GICR_TYPER + 4)) };
-                let typer = (hi as u64) << 32 | lo as u64;
-                if typer >> 32 == want {
-                    return Some(rd);
-                }
-                if typer & (1 << 4) != 0 {
-                    break; // Last
-                }
-                // GICv3 frames are 2 x 64 KiB; with VLPIS (GICv4) two more frames follow.
-                off += if typer & (1 << 1) != 0 { 0x40000 } else { 0x20000 };
-            }
-        }
-        None
+        current_redist()
     }
 
     fn sgi_write(&self, rd: usize, reg: usize, val: u32) {
-        unsafe { wr32(rd + GICR_SGI_FRAME + reg, val) }
+        sgi_write(rd, reg, val)
     }
 
-    /// Wake this CPU's redistributor and put its SGIs/PPIs in a known state
-    /// (group 1, priority 0xa0, all disabled and not pending/active).
     fn redist_init_current(&self) -> bool {
-        let Some(rd) = self.current_redist() else {
-            return false;
-        };
-        unsafe {
-            let waker = rd32(rd + GICR_WAKER);
-            wr32(rd + GICR_WAKER, waker & !GICR_WAKER_PROCESSOR_SLEEP);
-            let mut n = 0u32;
-            while rd32(rd + GICR_WAKER) & GICR_WAKER_CHILDREN_ASLEEP != 0 {
-                n += 1;
-                if n > 1_000_000 {
-                    warn!("gicv3: redistributor ChildrenAsleep stuck");
-                    return false;
-                }
-            }
-        }
-        self.sgi_write(rd, GICR_ICENABLER0, 0xffff_ffff);
-        self.sgi_write(rd, GICR_ICPENDR0, 0xffff_ffff);
-        self.sgi_write(rd, GICR_ICACTIVER0, 0xffff_ffff);
-        self.sgi_write(rd, GICR_IGROUPR0, 0xffff_ffff);
-        for irq in (0..32).step_by(4) {
-            self.sgi_write(rd, GICR_IPRIORITYR0 + irq, 0xa0a0_a0a0);
-        }
-        info!("gicv3: redistributor at {:#x} awake (affinity {:#x})", rd, mpidr_affinity());
-        true
+        redist_init_current()
     }
 }
 
-// TODO(SMP): secondary CPUs need redist_init_current() + GicV3CpuIf::init() in init_ap(),
-// and IPIs need SGIs through ICC_SGI1R_EL1 (send_sgi). GICv3 stays single-CPU for now.
+/// Redistributor regions (physical base, length) of the native GICv3, set by `irq_init`.
+static GICRS: Once<Vec<(usize, usize)>> = Once::new();
+/// True once the native (DT, redistributor-based) GICv3 driver is active.
+static NATIVE: AtomicBool = AtomicBool::new(false);
+
+/// SGI routing: a CPU's `gic_target_mask` is a single bit (1 << n); `ROUTE[n]` is its affinity
+/// (Aff3.Aff2.Aff1.Aff0). Eight CPUs at most.
+const MAX_CPUS: usize = 8;
+static ROUTE: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
+static NEXT_BIT: AtomicUsize = AtomicUsize::new(0);
+
+pub(crate) fn active() -> bool {
+    NATIVE.load(Ordering::Acquire)
+}
+
+/// Virtual address of the redistributor RD frame whose affinity matches the calling CPU.
+fn current_redist() -> Option<usize> {
+    let want = mpidr_affinity();
+    for &(phys, len) in GICRS.get()? {
+        let base = crate::PHYS_OFFSET + phys;
+        let mut off = 0usize;
+        while off + GICR_SGI_FRAME + 0x10000 <= len {
+            let rd = base + off;
+            let (lo, hi) = unsafe { (rd32(rd + GICR_TYPER), rd32(rd + GICR_TYPER + 4)) };
+            let typer = (hi as u64) << 32 | lo as u64;
+            if typer >> 32 == want {
+                return Some(rd);
+            }
+            if typer & (1 << 4) != 0 {
+                break; // Last
+            }
+            // GICv3 frames are 2 x 64 KiB; with VLPIS (GICv4) two more frames follow.
+            off += if typer & (1 << 1) != 0 { 0x40000 } else { 0x20000 };
+        }
+    }
+    None
+}
+
+fn sgi_write(rd: usize, reg: usize, val: u32) {
+    unsafe { wr32(rd + GICR_SGI_FRAME + reg, val) }
+}
+
+/// Wake this CPU's redistributor and put its SGIs/PPIs in a known state
+/// (group 1, priority 0xa0, PPIs disabled, SGIs enabled for IPIs, nothing pending/active).
+fn redist_init_current() -> bool {
+    let Some(rd) = current_redist() else {
+        return false;
+    };
+    unsafe {
+        let waker = rd32(rd + GICR_WAKER);
+        wr32(rd + GICR_WAKER, waker & !GICR_WAKER_PROCESSOR_SLEEP);
+        let mut n = 0u32;
+        while rd32(rd + GICR_WAKER) & GICR_WAKER_CHILDREN_ASLEEP != 0 {
+            n += 1;
+            if n > 1_000_000 {
+                warn!("gicv3: redistributor ChildrenAsleep stuck");
+                return false;
+            }
+        }
+    }
+    sgi_write(rd, GICR_ICENABLER0, 0xffff_ffff);
+    sgi_write(rd, GICR_ICPENDR0, 0xffff_ffff);
+    sgi_write(rd, GICR_ICACTIVER0, 0xffff_ffff);
+    sgi_write(rd, GICR_IGROUPR0, 0xffff_ffff);
+    for irq in (0..32).step_by(4) {
+        sgi_write(rd, GICR_IPRIORITYR0 + irq, 0xa0a0_a0a0);
+    }
+    // SGIs 0..15 carry the IPIs.
+    sgi_write(rd, GICR_ISENABLER0, 0xffff);
+    info!("gicv3: redistributor at {:#x} awake (affinity {:#x})", rd, mpidr_affinity());
+    true
+}
+
+/// Give the calling CPU its SGI target bit (once) and remember its affinity.
+fn register_current_cpu() -> Option<u8> {
+    let percpu = crate::percpu::PercpuBlock::current();
+    let existing = percpu.misc_arch_info.gic_target_mask.load(Ordering::Acquire);
+    if existing != 0 {
+        return Some(existing);
+    }
+    let bit = NEXT_BIT.fetch_add(1, Ordering::AcqRel);
+    if bit >= MAX_CPUS {
+        return None;
+    }
+    ROUTE[bit].store(mpidr_affinity(), Ordering::Release);
+    let mask = 1u8 << bit;
+    percpu.misc_arch_info.gic_target_mask.store(mask, Ordering::Release);
+    Some(mask)
+}
+
+/// Called on each secondary CPU (percpu block already installed).
+pub(crate) fn init_ap() -> Result<()> {
+    if !active() || !redist_init_current() {
+        return Err(Error::new(EINVAL));
+    }
+    unsafe { GicV3CpuIf.init() };
+    register_current_cpu().map(|_| ()).ok_or_else(|| Error::new(EINVAL))
+}
+
+pub(crate) fn cpu_capacity() -> Option<usize> {
+    active().then_some(MAX_CPUS)
+}
+
+pub(crate) fn current_cpu_target_mask() -> Option<u8> {
+    if !active() {
+        return None;
+    }
+    register_current_cpu()
+}
+
+/// Enable a private (SGI/PPI) interrupt in this CPU's redistributor.
+pub(crate) fn enable_local_irq(hwirq: u32) -> Result<()> {
+    if hwirq >= 32 {
+        return Err(Error::new(EINVAL));
+    }
+    let rd = current_redist().ok_or_else(|| Error::new(EINVAL))?;
+    sgi_write(rd, GICR_ISENABLER0, 1 << hwirq);
+    Ok(())
+}
+
+/// Send SGI `sgi` through ICC_SGI1R_EL1 to the CPUs in `target_mask` (bits as handed out by
+/// `register_current_cpu`), or to every other CPU when `None`.
+pub(crate) fn send_sgi(sgi: u8, target_mask: Option<u8>) -> Result<()> {
+    if sgi >= 16 || !active() {
+        return Err(Error::new(EINVAL));
+    }
+    unsafe { asm!("dsb ishst", options(nostack, preserves_flags)) };
+    let sgi1r = |aff: u64, list: u64, rs: u64, irm: u64| -> u64 {
+        let (aff1, aff2, aff3) = ((aff >> 8) & 0xff, (aff >> 16) & 0xff, (aff >> 24) & 0xff);
+        list | (aff1 << 16) | ((sgi as u64) << 24) | (aff2 << 32) | (irm << 40) | (rs << 44) | (aff3 << 48)
+    };
+    match target_mask {
+        None => unsafe { asm!("msr icc_sgi1r_el1, {}", in(reg) sgi1r(0, 0, 0, 1)) },
+        Some(0) => return Err(Error::new(EINVAL)),
+        Some(mask) => {
+            for bit in 0..MAX_CPUS {
+                if mask & (1 << bit) == 0 {
+                    continue;
+                }
+                let aff = ROUTE[bit].load(Ordering::Acquire);
+                let aff0 = aff & 0xff;
+                // Target list: bit (Aff0 % 16) of the 16-CPU group selected by RS = Aff0 / 16.
+                let v = sgi1r(aff, 1 << (aff0 % 16), aff0 / 16, 0);
+                unsafe { asm!("msr icc_sgi1r_el1, {}", in(reg) v) };
+            }
+        }
+    }
+    unsafe { asm!("isb", options(nostack, preserves_flags)) };
+    Ok(())
+}
 
 impl InterruptHandler for GicV3 {
     fn irq_handler(&mut self, _irq: u32, _token: &mut CleanLockToken) {}
@@ -264,6 +372,7 @@ impl InterruptController for GicV3 {
         // The ACPI path leaves `gicrs` empty and keeps its legacy behaviour.
         let native = !self.gicrs.is_empty();
         if native {
+            GICRS.call_once(|| self.gicrs.clone());
             unsafe { self.dist_init() };
             if !self.redist_init_current() {
                 error!("gicv3: no redistributor for this CPU (MPIDR {:#x})", mpidr_affinity());
@@ -274,6 +383,12 @@ impl InterruptController for GicV3 {
 
         unsafe {
             self.gic_cpu_if.init();
+        }
+        if native {
+            NATIVE.store(true, Ordering::Release);
+            if register_current_cpu().is_none() {
+                error!("gicv3: no SGI target slot for the boot CPU");
+            }
         }
         let idx = *irq_idx;
         let cnt = if self.gic_dist_if.nirqs > 1024 {
@@ -381,10 +496,8 @@ impl GicV3CpuIf {
         unsafe {
             let mut irq: usize;
             asm!("mrs {}, icc_iar1_el1", out(reg) irq);
-            irq &= 0x1ff;
-            if irq == 1023 {
-                panic!("irq_ack: got ID 1023!!!");
-            }
+            // INTID is bits 23:0; 1020..1023 are spurious and are filtered by the caller.
+            irq &= 0xff_ffff;
             irq as u32
         }
     }
