@@ -47,11 +47,7 @@ fn panic_handler_inner(info: &PanicInfo) -> ! {
         println!("CPU {}, CID <none>", cpu_id());
 
         println!("HALT");
-        loop {
-            unsafe {
-                interrupt::halt();
-            }
-        }
+        halt_forever();
     };
 
     println!("CPU {}, CID {:p}", cpu_id(), context_lock);
@@ -71,6 +67,29 @@ fn panic_handler_inner(info: &PanicInfo) -> ! {
     }
 
     println!("HALT");
+    halt_forever();
+}
+
+/// Halt; with the `panic_reset` feature (aarch64 bring-up aid) PSCI SYSTEM_RESET after ~10 s so an unattended
+/// board falls back to its default boot.
+fn halt_forever() -> ! {
+    #[cfg(all(target_arch = "aarch64", feature = "panic_reset"))]
+    {
+        let (freq, start): (u64, u64);
+        unsafe {
+            core::arch::asm!("mrs {}, cntfrq_el0", out(reg) freq);
+            core::arch::asm!("mrs {}, cntpct_el0", out(reg) start);
+        }
+        while {
+            let now: u64;
+            unsafe { core::arch::asm!("mrs {}, cntpct_el0", out(reg) now) };
+            now.wrapping_sub(start) < freq.saturating_mul(10)
+        } {
+            core::hint::spin_loop();
+        }
+        crate::arch::device::serial::raw_print(format_args!("\npanic_reset: PSCI SYSTEM_RESET\n"));
+        let _ = crate::arch::device::psci::system_reset();
+    }
     loop {
         unsafe {
             interrupt::halt();

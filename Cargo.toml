@@ -88,6 +88,7 @@ default = [
     #"debugger",
     "multi_core",
     "numa",
+    "panic_reset",
     "serial_debug",
     "self_modifying",
     "x86_kvm_pv",
@@ -95,6 +96,9 @@ default = [
     #"drop_panic",
     #"syscall_debug",
 ]
+
+# aarch64 bring-up: PSCI SYSTEM_RESET ~10 s after a kernel panic.
+panic_reset = []
 
 # Activates some limited code-overwriting optimizations, based on CPU features.
 self_modifying = []
