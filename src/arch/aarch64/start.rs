@@ -113,9 +113,11 @@ unsafe extern "C" fn start(args_ptr: *const KernelArgs) -> ! {
 
             // Initialize RMM
             let bump_allocator = crate::startup::memory::init(&args, None, None);
+            crate::devices::uart_tegra_tcu::early_puts("K5 mem init\r\n");
 
             // Initialize paging
             paging::init();
+            crate::devices::uart_tegra_tcu::early_puts("K6 paging\r\n");
 
             let mut mapper = rmm::PageMapper::current(rmm::TableKind::Kernel, bump_allocator);
             #[cfg(feature = "acpi")]
@@ -130,9 +132,11 @@ unsafe extern "C" fn start(args_ptr: *const KernelArgs) -> ! {
 
             // Setup kernel heap
             allocator::init();
+            crate::devices::uart_tegra_tcu::early_puts("K7 heap\r\n");
 
             // Activate memory logging
             crate::log::init();
+            crate::devices::uart_tegra_tcu::early_puts("K8 log\r\n");
 
             // Initialize devices
             match dtb_res {
@@ -151,6 +155,7 @@ unsafe extern "C" fn start(args_ptr: *const KernelArgs) -> ! {
                 }
             }
 
+            crate::devices::uart_tegra_tcu::early_puts("K9 devices\r\n");
             #[cfg(feature = "bringup_halt")]
             bringup_halt();
 

@@ -228,6 +228,7 @@ pub unsafe fn init_early(dtb: &Fdt<'_>) {
 /// Tegra194 TCU (no `reg`): `mboxes` name two HSP shared mailboxes ("rx"/"tx"), each as <&hsp type index>
 /// where bit 31 of the index marks the transmit direction. Shared mailbox N sits at HSP base + 0x10000 + N * 0x8000.
 fn tegra194_tcu(dtb: &Fdt<'_>) -> Option<uart_tegra_tcu::SerialPort> {
+    let dbg = uart_tegra_tcu::early_puts;
     let node = dtb
         .root()
         .all_nodes()
@@ -235,7 +236,18 @@ fn tegra194_tcu(dtb: &Fdt<'_>) -> Option<uart_tegra_tcu::SerialPort> {
         .find(|n| {
             n.property::<fdt::properties::Compatible>()
                 .is_some_and(|c| c.compatible_with("nvidia,tegra194-tcu"))
-        })?;
+        });
+    dbg(if node.is_some() { "T1 node\r\n" } else { "T1 no tcu node\r\n" });
+    if node.is_none() {
+        for (_, n) in dtb.root().all_nodes() {
+            if n.name.contains("serial") || n.name.contains("tcu") || n.name.contains("hsp") || n.name.contains("uart") {
+                dbg("T? ");
+                dbg(n.name);
+                dbg("\r\n");
+            }
+        }
+    }
+    let node = node?;
     let names = node.raw_property("mbox-names")?.as_value::<StringList>().ok()?;
     let mut cells = node
         .raw_property("mboxes")?
