@@ -36,22 +36,33 @@ use crate::{
     },
 };
 
+/// IRQ number as seen by the scheme: the x86 vector minus 32, or the virq of the devicetree
+/// interrupt controller tree (a GIC has up to 1020 INTIDs, so this cannot be a `u8`).
+pub type IrqNum = u16;
+
+/// Number of IRQs the scheme tracks: x86 has 224 vectors above the exceptions; the devicetree
+/// platforms use virqs that index `IRQ_CHIP.irq_desc`, which has 1024 entries.
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+const TOTAL_IRQ_COUNT: IrqNum = 224;
+#[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+const TOTAL_IRQ_COUNT: IrqNum = 1024;
+
 ///
 /// IRQ queues
-pub(super) static COUNTS: Mutex<[usize; 224]> = Mutex::new([0; 224]);
+pub(super) static COUNTS: Mutex<[usize; TOTAL_IRQ_COUNT as usize]> =
+    Mutex::new([0; TOTAL_IRQ_COUNT as usize]);
 static HANDLES: RwLock<L1, HandleMap<Handle>> = RwLock::new(HandleMap::new());
 
 /// These are IRQs 0..=15 (corresponding to interrupt vectors 32..=47). They are opened without the
 /// O_CREAT flag.
-const BASE_IRQ_COUNT: u8 = 16;
+const BASE_IRQ_COUNT: IrqNum = 16;
 
-/// These are the extended IRQs, 16..=223 (interrupt vectors 48..=255). Some of them are reserved
-/// for other devices, and some other interrupt vectors like 0x80 (software interrupts) and
-/// 0x40..=0x43 (IPI).
+/// The extended IRQs are 16..TOTAL_IRQ_COUNT (x86: interrupt vectors 48..=255). Some of them are
+/// reserved for other devices, and some other interrupt vectors like 0x80 (software interrupts)
+/// and 0x40..=0x43 (IPI).
 ///
 /// Since these are non-sharable, they must be opened with O_CREAT, which then reserves them. They
 /// are only freed when the file descriptor is closed.
-const TOTAL_IRQ_COUNT: u8 = 224;
 
 const INO_TOPLEVEL: u64 = 0x8002_0000_0000_0000;
 const INO_AVAIL: u64 = 0x8000_0000_0000_0000;
@@ -59,9 +70,14 @@ const INO_BSP: u64 = 0x8001_0000_0000_0000;
 const INO_PHANDLE: u64 = 0x8003_0000_0000_0000;
 
 /// Add to the input queue
-pub fn irq_trigger(irq: u8, token: &mut CleanLockToken) {
+pub fn irq_trigger(irq: IrqNum, token: &mut CleanLockToken) {
     #[cfg(feature = "irq_trace")]
     crate::irq_trace::record(2, irq as u32);
+    // Interrupts above the table have no userspace handles; the kernel's own handler already
+    // dealt with them.
+    if irq >= TOTAL_IRQ_COUNT {
+        return;
+    }
     COUNTS.lock()[irq as usize] += 1;
     let fds: SmallVec<[usize; 8]> = {
         HANDLES
@@ -85,25 +101,25 @@ enum Handle {
     SchemeRoot,
     Irq {
         ack: AtomicUsize,
-        irq: u8,
+        irq: IrqNum,
         reservation: Option<IrqReservation>,
         /// Opened as `gsi-N`: drop the I/O APIC route on close.
         routed: bool,
     },
     Avail(LogicalCpuId),
     TopLevel,
-    Phandle(u8, Vec<u8>),
+    Phandle(u32, Vec<u8>),
     Bsp,
 }
 
 #[derive(Clone, Copy)]
 struct IrqReservation {
     cpu_id: LogicalCpuId,
-    index: u8,
+    index: IrqNum,
 }
 
 impl Handle {
-    fn as_irq_handle(&self) -> Option<(&AtomicUsize, u8)> {
+    fn as_irq_handle(&self) -> Option<(&AtomicUsize, IrqNum)> {
         match self {
             &Self::Irq { ref ack, irq, .. } => Some((ack, irq)),
             _ => None,
@@ -147,7 +163,7 @@ impl IrqScheme {
         cpu_id: LogicalCpuId,
         path_str: &str,
     ) -> Result<(Handle, InternalFlags)> {
-        let irq_number = u8::from_str(path_str).or(Err(Error::new(ENOENT)))?;
+        let irq_number = IrqNum::from_str(path_str).or(Err(Error::new(ENOENT)))?;
 
         Ok(
             if irq_number < BASE_IRQ_COUNT && cpu_id == LogicalCpuId::BSP {
@@ -171,12 +187,15 @@ impl IrqScheme {
                 let reservation = if flags & O_STAT == 0 {
                     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
                     {
-                        let index = irq_to_vector(irq_number);
+                        let index = irq_to_vector(irq_number as u8);
                         if is_reserved(cpu_id, index) {
                             return Err(Error::new(EEXIST));
                         }
                         set_reserved(cpu_id, index, true);
-                        Some(IrqReservation { cpu_id, index })
+                        Some(IrqReservation {
+                            cpu_id,
+                            index: index.into(),
+                        })
                     }
                     #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
                     None
@@ -225,7 +244,7 @@ impl IrqScheme {
         Ok((
             Handle::Irq {
                 ack: AtomicUsize::new(0),
-                irq,
+                irq: irq.into(),
                 reservation: None,
                 routed,
             },
@@ -258,8 +277,13 @@ impl IrqScheme {
                 let irq_number = IRQ_CHIP
                     .irq_xlate(ic_idx, addr.as_slice())
                     .or(Err(Error::new(ENOENT)))?;
-                let irq_number = u8::try_from(irq_number).or(Err(Error::new(ENOENT)))?;
+                let irq_number = IrqNum::try_from(irq_number).or(Err(Error::new(ENOENT)))?;
                 if irq_number >= TOTAL_IRQ_COUNT {
+                    return Err(Error::new(ENOENT));
+                }
+                // A virq no controller mapped (past the end of the GIC's INTID range) would alias
+                // descriptor 0 and enable the wrong hardware line.
+                if !IRQ_CHIP.irq_desc[irq_number as usize].basic.used {
                     return Err(Error::new(ENOENT));
                 }
                 debug!("open_phandle_irq  virq={}", irq_number);
@@ -294,8 +318,8 @@ impl IrqScheme {
 const fn irq_to_vector(irq: u8) -> u8 {
     irq + 32
 }
-const fn vector_to_irq(vector: u8) -> u8 {
-    vector - 32
+const fn vector_to_irq(vector: u8) -> IrqNum {
+    vector as IrqNum - 32
 }
 
 impl crate::scheme::KernelScheme for IrqScheme {
@@ -381,7 +405,7 @@ impl crate::scheme::KernelScheme for IrqScheme {
                     if has_any {
                         let data = String::new();
                         (
-                            Handle::Phandle(phandle as u8, data.into_bytes()),
+                            Handle::Phandle(phandle as u32, data.into_bytes()),
                             InternalFlags::POSITIONED,
                         )
                     } else {
@@ -393,7 +417,7 @@ impl crate::scheme::KernelScheme for IrqScheme {
             }
             #[cfg(not(dtb))]
             panic!("")
-        } else if let Ok(plain_irq_number) = u8::from_str(path_str) {
+        } else if let Ok(plain_irq_number) = IrqNum::from_str(path_str) {
             if plain_irq_number < BASE_IRQ_COUNT {
                 (
                     Handle::Irq {
@@ -521,14 +545,14 @@ impl crate::scheme::KernelScheme for IrqScheme {
             ..
         } = handle
         {
-            set_reserved(reservation.cpu_id, reservation.index, false);
+            set_reserved(reservation.cpu_id, reservation.index as _, false);
         }
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
         if let Handle::Irq {
             irq, routed: true, ..
         } = handle
         {
-            crate::arch::device::ioapic::unroute_gsi(irq);
+            crate::arch::device::ioapic::unroute_gsi(irq as u8);
         }
         Ok(())
     }
