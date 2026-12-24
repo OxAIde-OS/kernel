@@ -227,7 +227,7 @@ pub(crate) fn handle(hwirq: u32, raw_iar: u32, token: &mut CleanLockToken) -> bo
     if cpu_id == crate::cpu_set::LogicalCpuId::BSP {
         timeout::trigger(token);
 
-        if let Ok(irq) = u8::try_from(config.virq) {
+        if let Ok(irq) = u16::try_from(config.virq) {
             irq_trigger(irq, token);
         }
     }

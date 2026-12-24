@@ -325,7 +325,7 @@ impl IrqChipCore {
                     if let Some(ic_idx) = desc.basic.child_ic_idx {
                         self.irq_chip_list.chips[ic_idx].ic.irq_handler(virq, token);
                     } else {
-                        irq_trigger(virq as u8, token);
+                        irq_trigger(virq as u16, token);
                     }
                 }
             }
@@ -408,7 +408,7 @@ pub fn register_irq(virq: u32, handler: Box<dyn InterruptHandler>) {
 }
 
 #[inline]
-pub fn is_reserved(_cpu_id: LogicalCpuId, index: u8) -> bool {
+pub fn is_reserved(_cpu_id: LogicalCpuId, index: u16) -> bool {
     unsafe { IRQ_CHIP.irq_desc[index as usize].basic.used }
 }
 
