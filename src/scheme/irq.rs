@@ -71,8 +71,6 @@ const INO_PHANDLE: u64 = 0x8003_0000_0000_0000;
 
 /// Add to the input queue
 pub fn irq_trigger(irq: IrqNum, token: &mut CleanLockToken) {
-    #[cfg(feature = "irq_trace")]
-    crate::irq_trace::record(2, irq as u32);
     // Interrupts above the table have no userspace handles; the kernel's own handler already
     // dealt with them.
     if irq >= TOTAL_IRQ_COUNT {

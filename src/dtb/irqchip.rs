@@ -413,7 +413,7 @@ pub fn is_reserved(_cpu_id: LogicalCpuId, index: u16) -> bool {
 }
 
 #[inline]
-pub fn set_reserved(_cpu_id: LogicalCpuId, index: u8, reserved: bool) {
+pub fn set_reserved(_cpu_id: LogicalCpuId, index: u16, reserved: bool) {
     unsafe {
         IRQ_CHIP.irq_desc[index as usize].basic.used = reserved;
         if reserved {
