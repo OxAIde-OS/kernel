@@ -59,6 +59,11 @@ impl Arch for AArch64Arch {
     /// on the Ultra96-V2 dynamically linked programs died with BRK/abort
     /// in freshly loaded library code. QEMU does not model caches.
     unsafe fn sync_icache(phys: PhysicalAddress, size: usize) {
+        // Only meaningful (and only assembles) on aarch64. x86 kernels still
+        // compile this module because arch/mod.rs gates it by pointer width.
+        #[cfg(not(target_arch = "aarch64"))]
+        let _ = (phys, size);
+        #[cfg(target_arch = "aarch64")]
         unsafe {
             let ctr: usize;
             asm!("mrs {}, ctr_el0", out(reg) ctr);
