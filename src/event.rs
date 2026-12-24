@@ -380,3 +380,58 @@ pub fn trigger_locked(
         }
     }
 }
+
+/// Lost-event diagnostics (#36): for every event queue with a blocked reader, how many events are queued
+/// and which of its registrations are ready right now. A reader blocked on an EMPTY queue while a
+/// registration is ready is an event that was dropped or never delivered (purge / trigger race).
+/// `verbose` prints every queue with waiters; otherwise only the suspicious ones.
+pub fn debug_dump(verbose: bool, token: &mut CleanLockToken) {
+    let list: alloc::vec::Vec<Arc<EventQueue>> = {
+        let Some(q) = QUEUES.try_read(token.token().token()) else {
+            println!("EVENTQ: queue list locked");
+            return;
+        };
+        q.values().cloned().collect()
+    };
+    for q in list {
+        let waiters = q.queue.debug_waiters(token);
+        let len = q.queue.debug_len(token);
+        if waiters.unwrap_or(0) == 0 {
+            continue;
+        }
+        let regs: alloc::vec::Vec<(RegKey, usize, EventFlags)> = {
+            let Some(reg) = REGISTRY.try_read(token.token().token()) else {
+                continue;
+            };
+            let mut v = alloc::vec::Vec::new();
+            for (rk, ql) in reg.iter() {
+                for (qk, fl) in ql.iter() {
+                    if qk.queue == q.id {
+                        v.push((RegKey { scheme: rk.scheme, number: rk.number }, qk.id, *fl));
+                    }
+                }
+            }
+            v
+        };
+        let mut ready_regs = 0;
+        for (rk, id, fl) in &regs {
+            if let Ok(ready) = sync(RegKey { scheme: rk.scheme, number: rk.number }, token) {
+                if !(ready & *fl).is_empty() {
+                    ready_regs += 1;
+                    if len == Some(0) {
+                        println!(
+                            "EVENTQ LOST? queue {} has {:?} blocked readers, 0 queued events, but reg fd {} scheme {:?} number {} flags {:?} is ready {:?}",
+                            q.id.get(), waiters, id, rk.scheme, rk.number, fl, ready
+                        );
+                    }
+                }
+            }
+        }
+        if verbose || ready_regs > 0 {
+            println!(
+                "EVENTQ queue {}: readers {:?} queued {:?} regs {} ready {}",
+                q.id.get(), waiters, len, regs.len(), ready_regs
+            );
+        }
+    }
+}

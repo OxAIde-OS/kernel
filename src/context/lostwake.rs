@@ -143,6 +143,7 @@ pub fn tick(token: &mut CleanLockToken) {
     }
     if now > HEARTBEAT.load(Ordering::Relaxed) as u128 + 30_000_000_000 {
         HEARTBEAT.store(now as u64, Ordering::Relaxed);
+        crate::event::debug_dump(false, token);
         println!("LOSTWAKE heartbeat: detector alive on cpu {}, {} tcowd contexts", crate::cpu_id().get(), tcowd.len());
     }
 
@@ -228,6 +229,7 @@ pub fn tick(token: &mut CleanLockToken) {
 
 fn dump_tcowd(now: u128, tcowd: &[Arc<ContextLock>], token: &mut CleanLockToken) {
     crate::scheme::user::debug_dump(token);
+    crate::event::debug_dump(true, token);
     println!("LOSTWAKE tcowd: a tcowd context that ran regularly has not run for 5 s (now {now})");
     for c in tcowd {
         if let Some(g) = c.try_read(token.token()) {

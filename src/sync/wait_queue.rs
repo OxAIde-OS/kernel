@@ -25,6 +25,9 @@ impl<T> WaitQueue<T> {
     pub fn debug_len(&self, token: &mut CleanLockToken) -> Option<usize> {
         self.inner.try_lock(token.token()).map(|g| g.len())
     }
+    pub fn debug_waiters(&self, token: &mut CleanLockToken) -> Option<usize> {
+        self.condition.debug_waiters(token)
+    }
     /// Drop queued items for which `keep` returns false.
     pub fn retain(&self, keep: impl FnMut(&T) -> bool, token: &mut CleanLockToken) {
         self.inner.lock(token.token()).retain(keep);

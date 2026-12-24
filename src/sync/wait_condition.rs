@@ -25,6 +25,11 @@ impl WaitCondition {
         }
     }
 
+    /// Diagnostics (#36): number of registered waiters (None if the list is locked).
+    pub fn debug_waiters(&self, token: &mut CleanLockToken) -> Option<usize> {
+        self.contexts.try_lock(token.token()).map(|g| g.len())
+    }
+
     // Notify all waiters
     pub fn notify(&self, token: &mut CleanLockToken) -> usize {
         self.notify_locked(token.token().downgrade())
