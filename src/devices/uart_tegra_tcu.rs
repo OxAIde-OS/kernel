@@ -96,3 +96,30 @@ pub fn early_puts(s: &str) {
         SerialPort::send_word(tx, word);
     }
 }
+
+/// Bring-up probe: read a physical register through the physmap, printing the address first so a fatal
+/// bus error (the board resets) still tells us which read it was.
+pub fn probe_read(name: &str, phys: usize) {
+    early_puts("probe ");
+    early_puts(name);
+    early_puts("\r\n");
+    let v = unsafe { ptr::read_volatile((crate::PHYS_OFFSET + phys) as *const u32) };
+    let hex = b"0123456789abcdef";
+    let mut buf = [0u8; 12];
+    buf[0] = b'=';
+    for i in 0..8 {
+        buf[1 + i] = hex[((v >> (28 - 4 * i)) & 0xf) as usize];
+    }
+    buf[9] = b'\r';
+    buf[10] = b'\n';
+    early_puts(core::str::from_utf8(&buf[..11]).unwrap_or("?"));
+}
+
+pub fn probe_hsp(tag: &str) {
+    early_puts("== HSP probe ");
+    early_puts(tag);
+    early_puts("\r\n");
+    probe_read("top0 SM0", 0x03c1_0000);
+    probe_read("top0 DIMENSIONING", 0x03c0_0380);
+    probe_read("top0 DB3 ENABLE", 0x03c9_0304);
+}

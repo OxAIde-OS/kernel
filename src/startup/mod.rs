@@ -230,6 +230,8 @@ pub(crate) fn kmain(bootstrap: Bootstrap, kmain_kstack: Kstack) -> ! {
 
     #[cfg(target_arch = "aarch64")]
     crate::devices::uart_tegra_tcu::early_puts("M5 run_userspace\r\n");
+    #[cfg(target_arch = "aarch64")]
+    crate::devices::uart_tegra_tcu::probe_hsp("run_userspace");
     #[cfg(all(target_arch = "x86_64", feature = "numa"))]
     crate::numa::dump_info();
     run_userspace(&mut token)

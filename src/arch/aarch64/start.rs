@@ -130,6 +130,7 @@ unsafe extern "C" fn start(args_ptr: *const KernelArgs) -> ! {
             // Initialize RMM
             let bump_allocator = crate::startup::memory::init(&args, None, None);
             crate::devices::uart_tegra_tcu::early_puts("K5 mem init\r\n");
+            crate::devices::uart_tegra_tcu::probe_hsp("kernel start");
 
             // Initialize paging
             paging::init();
