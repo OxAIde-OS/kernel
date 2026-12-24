@@ -52,6 +52,15 @@ mod imp {
     static CAL_TSC: AtomicU64 = AtomicU64::new(0);
     static CAL_NS: AtomicU64 = AtomicU64::new(0);
 
+    // PMU NMI watchdog (works with interrupts off, unlike the tick-driven detector)
+    static BEAT_TSC: [Pad<AtomicU64>; MAX_CPUS] = [const { Pad(AtomicU64::new(0)) }; MAX_CPUS];
+    static PMU_ARMED: [Pad<AtomicBool>; MAX_CPUS] = [const { Pad(AtomicBool::new(false)) }; MAX_CPUS];
+    static OWN_RIP: [Pad<AtomicUsize>; MAX_CPUS] = [const { Pad(AtomicUsize::new(0)) }; MAX_CPUS];
+    static OWN_RSP: [Pad<AtomicUsize>; MAX_CPUS] = [const { Pad(AtomicUsize::new(0)) }; MAX_CPUS];
+    static OWN_FL: [Pad<AtomicUsize>; MAX_CPUS] = [const { Pad(AtomicUsize::new(0)) }; MAX_CPUS];
+    static PMU_FIRES: AtomicU64 = AtomicU64::new(0);
+    const PMU_STALL_MS: u64 = 6000;
+
     static REPORTING: AtomicBool = AtomicBool::new(false);
     static NMI_WANTED: AtomicBool = AtomicBool::new(false);
     static LAST_REPORT_NS: AtomicU64 = AtomicU64::new(0);
@@ -117,6 +126,11 @@ mod imp {
     fn beat_ns(now_ns: u128) {
         let me = cpu();
         BEAT_NS[me].store(now_ns as u64, Ordering::Relaxed);
+        BEAT_TSC[me].store(tsc(), Ordering::Relaxed);
+        if !PMU_ARMED[me].load(Ordering::Relaxed) && TSC_PER_MS.load(Ordering::Relaxed) != 0 {
+            PMU_ARMED[me].store(true, Ordering::Relaxed);
+            pmu_arm();
+        }
         // calibrate the TSC against the monotonic clock once
         if TSC_PER_MS.load(Ordering::Relaxed) == 0 {
             let (t, n) = (tsc(), now_ns as u64);
@@ -195,20 +209,79 @@ mod imp {
         n
     }
 
-    /// NMI handler hook: returns true when the NMI was ours (the reporter asked for it).
+    const MSR_PERFEVTSEL0: u32 = 0x186;
+    const MSR_PMC0: u32 = 0xC1;
+    const MSR_GLOBAL_STATUS: u32 = 0x38E;
+    const MSR_GLOBAL_CTRL: u32 = 0x38F;
+    const MSR_GLOBAL_OVF_CTRL: u32 = 0x390;
+
+    fn pmu_period() -> u64 {
+        // ~0.5 s of unhalted core cycles (TSC rate ~ core rate on this CPU); must fit in 31 bits
+        (TSC_PER_MS.load(Ordering::Relaxed) * 500).min(0x7fff_0000)
+    }
+
+    /// Program PMC0 to count unhalted core cycles and raise an NMI on overflow (this CPU only).
+    fn pmu_arm() {
+        use core::arch::x86_64::__cpuid;
+        let r = unsafe { __cpuid(0xa) };
+        let (ver, counters) = (r.eax & 0xff, (r.eax >> 8) & 0xff);
+        if ver < 2 || counters < 1 {
+            return;
+        }
+        unsafe {
+            x86::msr::wrmsr(MSR_GLOBAL_CTRL, 0);
+            x86::msr::wrmsr(MSR_PERFEVTSEL0, 0);
+            x86::msr::wrmsr(MSR_PMC0, (0u64.wrapping_sub(pmu_period())) & 0xffff_ffff_ffff);
+            x86::msr::wrmsr(MSR_PERFEVTSEL0, 0x3c | (1 << 16) | (1 << 17) | (1 << 20) | (1 << 22));
+            crate::arch::device::local_apic::the_local_apic().set_lvt_perf(0x400);
+            x86::msr::wrmsr(MSR_GLOBAL_CTRL, 1);
+        }
+    }
+
+    /// NMI handler hook: returns true when the NMI was ours (the reporter asked for it, or the PMU watchdog fired).
     pub unsafe fn nmi(stack: &crate::arch::interrupt::InterruptStack) -> bool {
-        if !NMI_WANTED.load(Ordering::Acquire) {
+        let me = cpu();
+        let mut pmu = false;
+        if PMU_ARMED[me].load(Ordering::Relaxed) {
+            unsafe {
+                if x86::msr::rdmsr(MSR_GLOBAL_STATUS) & 1 != 0 {
+                    pmu = true;
+                    x86::msr::wrmsr(MSR_GLOBAL_OVF_CTRL, 1);
+                    x86::msr::wrmsr(MSR_PMC0, (0u64.wrapping_sub(pmu_period())) & 0xffff_ffff_ffff);
+                    crate::arch::device::local_apic::the_local_apic().set_lvt_perf(0x400);
+                }
+            }
+        }
+        if NMI_WANTED.load(Ordering::Acquire) {
+            let mut s = EMPTY;
+            s.rip = stack.iret.rip;
+            s.rsp = stack.iret.rsp;
+            s.cs = stack.iret.cs;
+            s.rflags = stack.iret.rflags;
+            s.n = walk(stack.preserved.rbp, stack.iret.rsp.min(stack.preserved.rbp), &mut s.frames);
+            s.valid = true;
+            unsafe { (*SLOTS.0.get())[me] = s };
+            return true;
+        }
+        if !pmu {
             return false;
         }
-        let me = cpu();
-        let mut s = EMPTY;
-        s.rip = stack.iret.rip;
-        s.rsp = stack.iret.rsp;
-        s.cs = stack.iret.cs;
-        s.rflags = stack.iret.rflags;
-        s.n = walk(stack.preserved.rbp, stack.iret.rsp.min(stack.preserved.rbp), &mut s.frames);
-        s.valid = true;
-        unsafe { (*SLOTS.0.get())[me] = s };
+        PMU_FIRES.fetch_add(1, Ordering::Relaxed);
+        let per_ms = TSC_PER_MS.load(Ordering::Relaxed).max(1);
+        let now = tsc();
+        let cpus = (crate::cpu_count() as usize).min(MAX_CPUS);
+        for c in 0..cpus {
+            let b = BEAT_TSC[c].load(Ordering::Relaxed);
+            if b != 0 && now > b + per_ms * PMU_STALL_MS {
+                OWN_RIP[me].store(stack.iret.rip, Ordering::Relaxed);
+                OWN_RSP[me].store(stack.iret.rsp, Ordering::Relaxed);
+                OWN_FL[me].store(stack.iret.rflags, Ordering::Relaxed);
+                let ns = CAL_NS.load(Ordering::Relaxed) as u128
+                    + now.saturating_sub(CAL_TSC.load(Ordering::Relaxed)) as u128 * 1_000_000 / per_ms as u128;
+                report(ns, format_args!("PMU NMI watchdog: cpu {c} took no timer tick for {} ms (seen on cpu {me})", (now - b) / per_ms));
+                break;
+            }
+        }
         true
     }
 
@@ -272,6 +345,13 @@ mod imp {
         unsafe { core::arch::asm!("mov {}, rbp", "mov {}, rsp", out(reg) rbp, out(reg) rsp) };
         s.n = walk(rbp, rsp, &mut s.frames);
         s.rsp = rsp;
+        if OWN_RIP[me].load(Ordering::Relaxed) != 0 {
+            // called from the NMI watchdog: use the interrupted state, not this frame
+            s.rip = OWN_RIP[me].swap(0, Ordering::Relaxed);
+            s.rsp = OWN_RSP[me].load(Ordering::Relaxed);
+            s.rflags = OWN_FL[me].load(Ordering::Relaxed);
+            s.n = 0;
+        }
         s.valid = true;
         unsafe { (*SLOTS.0.get())[me] = s };
         // wait for the others (~300 ms)
@@ -295,7 +375,7 @@ mod imp {
                 now_ns.saturating_sub(beat) / 1_000_000_000,
                 if sl.valid { "" } else { "NO NMI REPLY " }
             );
-            if sl.valid && c != me {
+            if sl.valid && (c != me || sl.rip != 0) {
                 let _ = write!(w, "rip {:#x} rsp {:#x} cs {:#x} fl {:#x} ifl {} ", sl.rip, sl.rsp, sl.cs, sl.rflags, (sl.rflags >> 9) & 1);
             }
             if wl != 0 && wage < 4000 {
