@@ -132,9 +132,10 @@ pub fn shootdown_tlb_ipi(target: Option<LogicalCpuId>) {
             == true
         {
             // Load is faster than CAS or on x86, LOCK BTS
+            let mut bo = crate::sync::backoff::Backoff::new();
             while percpublock.wants_tlb_shootdown.load(Ordering::Relaxed) == true {
                 my_percpublock.maybe_handle_tlb_shootdown();
-                core::hint::spin_loop();
+                bo.spin();
             }
         }
 
