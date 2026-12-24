@@ -18,8 +18,8 @@ use crate::{
     syscall::{
         data::Stat,
         error::{Error, Result, EBADF, ENOENT},
-        flag::{MODE_DIR, MODE_FILE},
-        usercopy::{UserSliceRo, UserSliceWo},
+        flag::{CallFlags, MODE_DIR, MODE_FILE},
+        usercopy::{UserSliceRo, UserSliceRw, UserSliceWo},
     },
 };
 
@@ -44,6 +44,8 @@ mod iostat;
 mod irq;
 mod log;
 mod memstat;
+#[cfg(target_arch = "aarch64")]
+mod navss_mmio;
 #[cfg(all(feature = "numa", target_arch = "x86_64"))]
 mod numa;
 mod stat;
@@ -100,6 +102,9 @@ const FILES: &[(&str, Kind)] = &[
     ("irq", Rd(irq::resource)),
     ("log", Rd(log::resource)),
     ("memstat", Rd(memstat::resource)),
+    // Batched MMIO on the J721E MCU NAVSS windows, used through SYS_CALL only (see navss_mmio.rs).
+    #[cfg(target_arch = "aarch64")]
+    ("navss_mmio", Wr(|_, _| Err(Error::new(EINVAL)))),
     #[cfg(all(feature = "numa", target_arch = "x86_64"))]
     ("numa", Rd(numa::resource)),
     ("syscall", Rd(syscall::resource)),
@@ -173,6 +178,24 @@ impl KernelScheme for SysScheme {
                 data: Arc::new(RwLock::new(None)),
             });
             Ok(OpenResult::SchemeLocal(id, InternalFlags::POSITIONED))
+        }
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    fn kcall(
+        &self,
+        fds: &[usize],
+        payload: UserSliceRw,
+        _flags: CallFlags,
+        _metadata: &[u64],
+        token: &mut CleanLockToken,
+    ) -> Result<usize> {
+        let [id] = <[usize; 1]>::try_from(fds).map_err(|_| Error::new(EINVAL))?;
+        match HANDLES.read(token.token()).get(id)? {
+            Handle::Resource {
+                path: "navss_mmio", ..
+            } => navss_mmio::call(payload),
+            _ => Err(Error::new(EINVAL)),
         }
     }
 
