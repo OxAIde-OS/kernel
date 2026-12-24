@@ -11,7 +11,7 @@
 //! executed if one is invalid (EINVAL). The batch then runs in order between `dsb sy` barriers and read
 //! values are stored back into the `value` fields. Returns the number of entries. At most 256 entries.
 //!
-//! The windows are the J721E MCU NAVSS ones, enabled only when the device tree has the MCU UDMAP node.
+//! The windows are the J721E MCU NAVSS ones (plus the main UDMASS interrupt aggregator), enabled only when the device tree has the MCU UDMAP node.
 
 use crate::{
     dtb::global_dtb,
@@ -25,8 +25,11 @@ use crate::{
 use alloc::{collections::BTreeSet, vec::Vec};
 use core::sync::atomic::{AtomicU8, Ordering};
 
-/// (base, size): ringacc RT, ringacc FIFOs, ringacc proxy target, UDMAP tchan RT, UDMAP rchan RT.
-const WINDOWS: [(usize, usize); 5] = [
+/// (base, size): ringacc RT, ringacc FIFOs, ringacc proxy target, UDMAP tchan RT, UDMAP rchan RT, and the
+/// virtual-interrupt status registers of the main UDMASS interrupt aggregator (the MCU rings raise their
+/// completion events there; 0x1000 per vint: enable, status, masked status).
+const WINDOWS: [(usize, usize); 6] = [
+    (0x33d0_0000, 0x10_0000),
     (0x2b80_0000, 0x40_0000),
     (0x2b00_0000, 0x40_0000),
     (0x2a50_0000, 0x4_0000),
