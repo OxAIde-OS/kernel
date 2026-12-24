@@ -29,8 +29,11 @@ impl<T> WaitQueue<T> {
         self.condition.debug_waiters(token)
     }
     /// Drop queued items for which `keep` returns false.
-    pub fn retain(&self, keep: impl FnMut(&T) -> bool, token: &mut CleanLockToken) {
-        self.inner.lock(token.token()).retain(keep);
+    pub fn retain(&self, keep: impl FnMut(&T) -> bool, token: &mut CleanLockToken) -> usize {
+        let mut inner = self.inner.lock(token.token());
+        let before = inner.len();
+        inner.retain(keep);
+        before - inner.len()
     }
     pub fn is_currently_empty(&self, token: &mut CleanLockToken) -> bool {
         self.inner.lock(token.token()).is_empty()
