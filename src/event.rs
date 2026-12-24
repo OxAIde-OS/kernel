@@ -387,7 +387,8 @@ pub fn trigger_locked(
 /// `verbose` prints every queue with waiters; otherwise only the suspicious ones.
 pub fn debug_dump(verbose: bool, token: &mut CleanLockToken) {
     let list: alloc::vec::Vec<Arc<EventQueue>> = {
-        let Some(q) = QUEUES.try_read(token.token().token()) else {
+        let mut t0 = token.token();
+        let Some(q) = QUEUES.try_read(t0.token()) else {
             println!("EVENTQ: queue list locked");
             return;
         };
@@ -400,7 +401,8 @@ pub fn debug_dump(verbose: bool, token: &mut CleanLockToken) {
             continue;
         }
         let regs: alloc::vec::Vec<(RegKey, usize, EventFlags)> = {
-            let Some(reg) = REGISTRY.try_read(token.token().token()) else {
+            let mut t1 = token.token();
+            let Some(reg) = REGISTRY.try_read(t1.token()) else {
                 continue;
             };
             let mut v = alloc::vec::Vec::new();
