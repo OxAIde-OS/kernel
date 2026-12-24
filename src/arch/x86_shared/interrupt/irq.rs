@@ -86,7 +86,7 @@ unsafe fn trigger(irq: u8) {
             }
         }
         let mut token = CleanLockToken::new();
-        irq_trigger(irq, &mut token);
+        irq_trigger(irq.into(), &mut token);
     }
 }
 
@@ -366,7 +366,7 @@ interrupt_error!(generic_irq, |_stack, code| {
     // A routed level-triggered GSI stays asserted until the driver services the device:
     // mask it before the EOI, `acknowledge` unmasks it. MSI and edge lines are untouched.
     ioapic::mask_routed_level(irq);
-    irq_trigger(irq, &mut token);
+    irq_trigger(irq.into(), &mut token);
 
     unsafe { lapic_eoi() };
 });

@@ -358,7 +358,7 @@ impl IrqChipCore {
                         // the first PCI INTx (nvmed on QEMU virt) froze the system.
                         self.irq_disable(virq);
                         self.irq_eoi(virq);
-                        irq_trigger(virq as u8, token);
+                        irq_trigger(virq as u16, token);
                     }
                 }
             }
@@ -384,10 +384,10 @@ impl IrqChipCore {
             .position(|x| x.phandle == phandle)
     }
 
-    pub fn irq_iter_for(&self, ic_idx: u32) -> impl Iterator<Item = u8> + '_ {
+    pub fn irq_iter_for(&self, ic_idx: u32) -> impl Iterator<Item = u32> + '_ {
         self.irq_desc.iter().filter_map(move |x| {
             if x.basic.ic_idx == ic_idx as usize {
-                Some(x.basic.ic_irq as u8)
+                Some(x.basic.ic_irq)
             } else {
                 None
             }
@@ -443,12 +443,12 @@ pub fn register_irq(virq: u32, handler: Box<dyn InterruptHandler>) {
 }
 
 #[inline]
-pub fn is_reserved(_cpu_id: LogicalCpuId, index: u8) -> bool {
+pub fn is_reserved(_cpu_id: LogicalCpuId, index: u16) -> bool {
     unsafe { IRQ_CHIP.irq_desc[index as usize].basic.reserved }
 }
 
 #[inline]
-pub fn set_reserved(_cpu_id: LogicalCpuId, index: u8, reserved: bool) {
+pub fn set_reserved(_cpu_id: LogicalCpuId, index: u16, reserved: bool) {
     unsafe {
         IRQ_CHIP.irq_desc[index as usize].basic.reserved = reserved;
         if reserved {
