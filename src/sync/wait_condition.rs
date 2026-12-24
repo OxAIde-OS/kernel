@@ -141,7 +141,9 @@ impl WaitCondition {
                 let signalled = context.sigcontrol().is_some_and(|(control, pctl, _)| {
                     control.currently_pending_unblocked(pctl) != 0
                 });
-                if !signalled {
+                // A timed wait that expired is the normal way out of read_with_timeout/poll: only warn for a real
+                // wake-up that carries neither a signal nor a timeout.
+                if !signalled && !context.woke_by_timeout {
                     warn!(
                         "spurious wake: {} waiting on {:?} unblocked by {:?}, status {:?}",
                         context.name,
