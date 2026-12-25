@@ -25,6 +25,10 @@ impl<T> WaitQueue<T> {
     pub fn debug_len(&self, token: &mut CleanLockToken) -> Option<usize> {
         self.inner.try_lock(token.token()).map(|g| g.len())
     }
+    /// Drop queued items for which `keep` returns false.
+    pub fn retain(&self, keep: impl FnMut(&T) -> bool, token: &mut CleanLockToken) {
+        self.inner.lock(token.token()).retain(keep);
+    }
     pub fn is_currently_empty(&self, token: &mut CleanLockToken) -> bool {
         self.inner.lock(token.token()).is_empty()
     }
