@@ -2,7 +2,7 @@ use ::syscall::Exception;
 use rmm::VirtualAddress;
 
 use crate::{
-    context::signal::excp_handler,
+    context::signal::{excp_handler, raise_fault_signal},
     memory::{ArchIntCtx, GenericPfFlags},
     sync::CleanLockToken,
     syscall,
@@ -22,6 +22,35 @@ fn exception_code(esr: usize) -> u8 {
 }
 fn iss(esr: usize) -> u32 {
     (esr & 0x01ff_ffff) as u32
+}
+
+// Linux/Redox signal numbers.
+const SIGILL: usize = 4;
+const SIGTRAP: usize = 5;
+const SIGBUS: usize = 7;
+const SIGFPE: usize = 8;
+const SIGSEGV: usize = 11;
+
+/// Map an EL0 synchronous exception (ESR_EL1 EC and the abort FSC) to the POSIX signal x86_64
+/// raises for the equivalent fault.
+fn fault_signal(esr: usize) -> usize {
+    let fsc = esr & 0x3f;
+    match exception_code(esr) {
+        // Instruction / data abort from a lower EL: alignment and external aborts are bus
+        // errors, translation / access flag / permission faults are segmentation faults.
+        0b100000 | 0b100100 => match fsc {
+            0b100001 | 0b010000..=0b010111 => SIGBUS,
+            _ => SIGSEGV,
+        },
+        // PC / SP alignment faults.
+        0b100010 | 0b100110 => SIGBUS,
+        // BRK, breakpoint, software step, watchpoint.
+        0b111100 | 0b110000 | 0b110010 | 0b110100 => SIGTRAP,
+        // Floating-point exception.
+        0b101100 => SIGFPE,
+        // Unknown / undefined instruction, trapped SIMD/SVE/system instructions, illegal state.
+        _ => SIGILL,
+    }
 }
 
 unsafe fn far_el1() -> usize {
@@ -215,6 +244,18 @@ exception_stack!(synchronous_exception_at_el0, |stack| {
 
             ty => {
                 if !pf_inner(stack, ty as u8, "sync_exc_el0") {
+                    let (esr, elr) = (stack.iret.esr_el1, stack.iret.elr_el1);
+                    let signo = fault_signal(esr);
+                    if raise_fault_signal(signo) {
+                        info!(
+                            "EL0 fault: ESR {:#x} FAR {:#x} PC {:#x} -> signal {}",
+                            esr,
+                            far_el1(),
+                            elr,
+                            signo
+                        );
+                        return;
+                    }
                     error!(
                         "FATAL: Not an SVC induced synchronous exception (ty={:b})",
                         ty
