@@ -142,6 +142,18 @@ pub unsafe fn cntfrq_el0() -> u32 {
     }
 }
 
+/// CNTKCTL_EL1 bit 1: EL0 may read the virtual counter (CNTVCT_EL0) and CNTFRQ_EL0.
+pub const CNTKCTL_EL0VCTEN: u64 = 1 << 1;
+
+/// Let EL0 read the virtual counter, as Linux does. The physical counter (EL0PCTEN), the EL0 timer
+/// registers (EL0VTEN/EL0PTEN) and the event stream stay disabled. Firmware leaves this register in
+/// an unspecified state (a user-space `mrs cntvct_el0` faults when it is clear), so every CPU sets it.
+pub unsafe fn cntkctl_el1_init() {
+    unsafe {
+        asm!("msr cntkctl_el1, {}", "isb", in(reg) CNTKCTL_EL0VCTEN, options(nomem, nostack));
+    }
+}
+
 pub unsafe fn cntvct_el0() -> u64 {
     unsafe {
         let ret: u64;
