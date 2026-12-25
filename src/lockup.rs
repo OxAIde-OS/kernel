@@ -216,7 +216,7 @@ mod imp {
     const MSR_GLOBAL_OVF_CTRL: u32 = 0x390;
 
     /// Nominal NMI interval per busy CPU, in ms of unhalted core cycles (TSC rate ~ core rate on this CPU).
-    const PMU_PERIOD_MS: u64 = 5000;
+    const PMU_PERIOD_MS: u64 = 500;
     const MSR_A_PMC0: u32 = 0x4C1;
     const MSR_PERF_CAPABILITIES: u32 = 0x345;
     /// PMCs take full-width (48-bit) writes at MSR_A_PMC0 (perf capabilities bit 13); else only 31-bit periods fit.
