@@ -340,7 +340,7 @@ pub(crate) fn handle(hwirq: u32, raw_iar: u32, token: &mut CleanLockToken) -> bo
     }
     if tick_due && bsp {
         super::serial::poll_rx(token);
-        #[cfg(feature = "panic_reset")]
+        #[cfg(feature = "bringup_deadline")]
         bringup_deadline();
 
         if let Ok(irq) = u16::try_from(config.virq) {
@@ -445,7 +445,9 @@ fn heartbeat(cpu_id: crate::cpu_set::LogicalCpuId) {
 
 /// Bring-up safety net: PSCI SYSTEM_RESET about 15 minutes after the first timer tick, so a run that
 /// reaches userspace (or hangs with the timer alive) returns the board to its default boot by itself.
-#[cfg(feature = "panic_reset")]
+/// OPT-IN (feature `bringup_deadline`, off by default): a daily or soak run must not reset the board
+/// behind its back (it looked like a hang: the stage OS or Android came up instead of Redox).
+#[cfg(feature = "bringup_deadline")]
 fn bringup_deadline() {
     use core::sync::atomic::{AtomicU64, Ordering};
     static DEADLINE: AtomicU64 = AtomicU64::new(0);

@@ -99,6 +99,8 @@ default = [
 
 # aarch64 bring-up: PSCI SYSTEM_RESET ~10 s after a kernel panic.
 panic_reset = []
+# Jetson bring-up safety net: PSCI SYSTEM_RESET 900 s after the first timer tick (opt-in, never default).
+bringup_deadline = []
 # Jetson bring-up: print diagnostics, hold 90 s, reset (temporary).
 bringup_halt = []
 
