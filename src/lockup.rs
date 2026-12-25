@@ -215,9 +215,27 @@ mod imp {
     const MSR_GLOBAL_CTRL: u32 = 0x38F;
     const MSR_GLOBAL_OVF_CTRL: u32 = 0x390;
 
+    /// Nominal NMI interval per busy CPU, in ms of unhalted core cycles (TSC rate ~ core rate on this CPU).
+    const PMU_PERIOD_MS: u64 = 5000;
+    const MSR_A_PMC0: u32 = 0x4C1;
+    const MSR_PERF_CAPABILITIES: u32 = 0x345;
+    /// PMCs take full-width (48-bit) writes at MSR_A_PMC0 (perf capabilities bit 13); else only 31-bit periods fit.
+    static PMU_FULL_WIDTH: AtomicBool = AtomicBool::new(false);
+
     fn pmu_period() -> u64 {
-        // ~0.5 s of unhalted core cycles (TSC rate ~ core rate on this CPU); must fit in 31 bits
-        (TSC_PER_MS.load(Ordering::Relaxed) * 500).min(0x7fff_0000)
+        let p = TSC_PER_MS.load(Ordering::Relaxed) * PMU_PERIOD_MS;
+        if PMU_FULL_WIDTH.load(Ordering::Relaxed) { p.min(0x7fff_ffff_0000) } else { p.min(0x7fff_0000) }
+    }
+
+    unsafe fn pmu_reload() {
+        let v = (0u64.wrapping_sub(pmu_period())) & 0xffff_ffff_ffff;
+        unsafe {
+            if PMU_FULL_WIDTH.load(Ordering::Relaxed) {
+                x86::msr::wrmsr(MSR_A_PMC0, v);
+            } else {
+                x86::msr::wrmsr(MSR_PMC0, v);
+            }
+        }
     }
 
     /// Program PMC0 to count unhalted core cycles and raise an NMI on overflow (this CPU only).
@@ -228,10 +246,14 @@ mod imp {
         if ver < 2 || counters < 1 {
             return;
         }
+        // PDCM (cpuid.1:ecx[15]) says IA32_PERF_CAPABILITIES exists
+        if unsafe { __cpuid(1) }.ecx & (1 << 15) != 0 && unsafe { x86::msr::rdmsr(MSR_PERF_CAPABILITIES) } & (1 << 13) != 0 {
+            PMU_FULL_WIDTH.store(true, Ordering::Relaxed);
+        }
         unsafe {
             x86::msr::wrmsr(MSR_GLOBAL_CTRL, 0);
             x86::msr::wrmsr(MSR_PERFEVTSEL0, 0);
-            x86::msr::wrmsr(MSR_PMC0, (0u64.wrapping_sub(pmu_period())) & 0xffff_ffff_ffff);
+            pmu_reload();
             x86::msr::wrmsr(MSR_PERFEVTSEL0, 0x3c | (1 << 16) | (1 << 17) | (1 << 20) | (1 << 22));
             crate::arch::device::local_apic::the_local_apic().set_lvt_perf(0x400);
             x86::msr::wrmsr(MSR_GLOBAL_CTRL, 1);
@@ -247,7 +269,7 @@ mod imp {
                 if x86::msr::rdmsr(MSR_GLOBAL_STATUS) & 1 != 0 {
                     pmu = true;
                     x86::msr::wrmsr(MSR_GLOBAL_OVF_CTRL, 1);
-                    x86::msr::wrmsr(MSR_PMC0, (0u64.wrapping_sub(pmu_period())) & 0xffff_ffff_ffff);
+                    pmu_reload();
                     crate::arch::device::local_apic::the_local_apic().set_lvt_perf(0x400);
                 }
             }
@@ -278,7 +300,7 @@ mod imp {
                 OWN_FL[me].store(stack.iret.rflags, Ordering::Relaxed);
                 let ns = CAL_NS.load(Ordering::Relaxed) as u128
                     + now.saturating_sub(CAL_TSC.load(Ordering::Relaxed)) as u128 * 1_000_000 / per_ms as u128;
-                report(ns, format_args!("PMU NMI watchdog: cpu {c} took no timer tick for {} ms (seen on cpu {me})", (now - b) / per_ms));
+                report(ns, format_args!("PMU NMI watchdog (period {} ms, full-width {}): cpu {c} took no timer tick for {} ms (seen on cpu {me})", pmu_period() / per_ms, PMU_FULL_WIDTH.load(Ordering::Relaxed), (now - b) / per_ms));
                 break;
             }
         }
