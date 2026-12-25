@@ -85,7 +85,7 @@ pub fn signal_handler(token: &mut CleanLockToken) {
 /// the signal is blocked, delivery is inhibited, or the fault happened while handling an
 /// exception); the caller then ends the thread as an unhandled exception. A blocked fault signal
 /// is not forced open: re-executing the faulting instruction would only fault again forever.
-pub fn raise_fault_signal(signo: usize) -> bool {
+pub fn raise_fault_signal(signo: usize, esr: usize, addr: usize) -> bool {
     let mut token = unsafe { CleanLockToken::new() };
     let current = context::current();
     {
@@ -105,6 +105,9 @@ pub fn raise_fault_signal(signo: usize) -> bool {
         {
             return false;
         }
+        // Fault details for si_addr / si_code (relibc consumes and clears saved_excp_code).
+        tctl.saved_excp_addr.set(addr);
+        tctl.saved_excp_code.set(esr);
         tctl.word[0].fetch_or(bit, Ordering::Release);
     }
     drop(current);

@@ -246,13 +246,17 @@ exception_stack!(synchronous_exception_at_el0, |stack| {
                 if !pf_inner(stack, ty as u8, "sync_exc_el0") {
                     let (esr, elr) = (stack.iret.esr_el1, stack.iret.elr_el1);
                     let signo = fault_signal(esr);
-                    if raise_fault_signal(signo) {
+                    // Aborts and PC alignment report FAR_EL1; undefined instruction, BRK, FP
+                    // exceptions and SP alignment report the PC.
+                    let far = far_el1();
+                    let addr = match exception_code(esr) {
+                        0b100000 | 0b100100 | 0b100010 => far,
+                        _ => elr,
+                    };
+                    if raise_fault_signal(signo, esr, addr) {
                         info!(
                             "EL0 fault: ESR {:#x} FAR {:#x} PC {:#x} -> signal {}",
-                            esr,
-                            far_el1(),
-                            elr,
-                            signo
+                            esr, far, elr, signo
                         );
                         return;
                     }
