@@ -55,6 +55,7 @@ use alloc::sync::Arc;
 use core::marker::PhantomData;
 
 use crate::percpu::PercpuBlock;
+use crate::sync::backoff::Backoff;
 
 /// Lock level of a mutex
 ///
@@ -320,6 +321,7 @@ impl<L: Level, T> Mutex<L, T> {
             #[cfg(feature = "busy_panic")]
             let mut i = DEADLOCK_SPIN_CAP;
             let my_percpu = PercpuBlock::current();
+            let mut bo = Backoff::new();
             let mut sw = new_spin_watch();
 
             loop {
@@ -333,7 +335,7 @@ impl<L: Level, T> Mutex<L, T> {
                     None => {
                         my_percpu.maybe_handle_tlb_shootdown();
                         spin_check(&mut sw, "lock", core::panic::Location::caller(), &self.hold);
-                        core::hint::spin_loop();
+                        bo.spin();
                         #[cfg(feature = "busy_panic")]
                         {
                             i -= 1;
@@ -485,6 +487,7 @@ impl<L: Level, T> RwLock<L, T> {
             #[cfg(feature = "busy_panic")]
             let mut i = DEADLOCK_SPIN_CAP;
             let my_percpu = PercpuBlock::current();
+            let mut bo = Backoff::new();
             let mut sw = new_spin_watch();
             self.waiting_writers.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
             loop {
@@ -497,7 +500,7 @@ impl<L: Level, T> RwLock<L, T> {
                     None => {
                         my_percpu.maybe_handle_tlb_shootdown();
                         spin_check(&mut sw, "write", core::panic::Location::caller(), &self.hold);
-                        core::hint::spin_loop();
+                        bo.spin();
                         #[cfg(feature = "busy_panic")]
                         {
                             i -= 1;
@@ -533,13 +536,14 @@ impl<L: Level, T> RwLock<L, T> {
             #[cfg(feature = "busy_panic")]
             let mut i = DEADLOCK_SPIN_CAP;
             let my_percpu = PercpuBlock::current();
+            let mut bo = Backoff::new();
             let mut sw = new_spin_watch();
             let mut patience = 50_000u32;
             loop {
                 if patience > 0 && self.waiting_writers.load(core::sync::atomic::Ordering::Relaxed) != 0 {
                     patience -= 1;
                     my_percpu.maybe_handle_tlb_shootdown();
-                    core::hint::spin_loop();
+                    bo.spin();
                     continue;
                 }
                 match (if self.inner.writer_count() != 0 { None } else { self.inner.try_read() }) {
@@ -550,7 +554,7 @@ impl<L: Level, T> RwLock<L, T> {
                     None => {
                         my_percpu.maybe_handle_tlb_shootdown();
                         spin_check(&mut sw, "read", core::panic::Location::caller(), &self.hold);
-                        core::hint::spin_loop();
+                        bo.spin();
                         #[cfg(feature = "busy_panic")]
                         {
                             i -= 1;
@@ -577,6 +581,7 @@ impl<L: Level, T> RwLock<L, T> {
             #[cfg(feature = "busy_panic")]
             let mut i = DEADLOCK_SPIN_CAP;
             let my_percpu = PercpuBlock::current();
+            let mut bo = Backoff::new();
             let mut sw = new_spin_watch();
             loop {
                 match (if self.inner.writer_count() != 0 { None } else { self.inner.try_upgradeable_read() }) {
@@ -587,7 +592,7 @@ impl<L: Level, T> RwLock<L, T> {
                     None => {
                         my_percpu.maybe_handle_tlb_shootdown();
                         spin_check(&mut sw, "upgradeable_read", core::panic::Location::caller(), &self.hold);
-                        core::hint::spin_loop();
+                        bo.spin();
                         #[cfg(feature = "busy_panic")]
                         {
                             i -= 1;
@@ -643,6 +648,7 @@ impl<L: Level, T> RwLock<L, T> {
         #[cfg(feature = "busy_panic")]
         let mut i = DEADLOCK_SPIN_CAP;
         let my_percpu = PercpuBlock::current();
+            let mut bo = Backoff::new();
             let mut sw = new_spin_watch();
         loop {
             match (if self.inner.writer_count() != 0 || self.inner.reader_count() != 0 { None } else { self.inner.try_write() }) {
@@ -662,7 +668,7 @@ impl<L: Level, T> RwLock<L, T> {
                     while self.inner.writer_count() != 0 || self.inner.reader_count() != 0 {
                         my_percpu.maybe_handle_tlb_shootdown();
                         spin_check(&mut sw, "write_arc", core::panic::Location::caller(), &self.hold);
-                        core::hint::spin_loop();
+                        bo.spin();
                         #[cfg(feature = "busy_panic")]
                         {
                             i -= 1;

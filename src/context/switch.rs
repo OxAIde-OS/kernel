@@ -92,6 +92,7 @@ fn update_runnable(
     {
         context.wake = None;
         context.unblock_no_ipi();
+        context.woke_by_timeout = true;
         #[cfg(feature = "wake_diag")]
         crate::context::wake_diag::timeout_fired(context.debug_id);
     }
@@ -451,6 +452,7 @@ fn schedule(
                 {
                     guard.wake = None;
                     guard.unblock_no_ipi();
+                    guard.woke_by_timeout = true;
                     #[cfg(feature = "wake_diag")]
                     crate::context::wake_diag::timeout_fired(guard.debug_id);
                 }

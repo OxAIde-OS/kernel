@@ -103,6 +103,8 @@ pub struct Context {
     pub status_reason: &'static str,
     /// DEBUG(spurious-eintr): who last made this context runnable.
     pub last_unblock: Option<&'static core::panic::Location<'static>>,
+    /// Set by the scheduler when a timed block was ended by its deadline expiring; cleared on the next block().
+    pub woke_by_timeout: bool,
     /// Whether the context is running, i.e. some hw-thread is using its stack, registers, address
     /// space, etc.
     ///
@@ -231,6 +233,7 @@ impl Context {
             },
             status_reason: "",
             last_unblock: None,
+            woke_by_timeout: false,
             running: false,
             currently_scheduled: false,
             cpu_id: None,
@@ -290,6 +293,7 @@ impl Context {
             // DEBUG(spurious-eintr): forget the previous unblock, so a later wake-up that does not go through
             // unblock_no_ipi (signal, timeout, scheduler) shows as None instead of a stale location.
             self.last_unblock = None;
+            self.woke_by_timeout = false;
             true
         } else {
             false

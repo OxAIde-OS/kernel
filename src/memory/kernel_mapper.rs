@@ -43,6 +43,7 @@ impl<const RW: bool> KernelMapper<RW> {
         };
 
         let current_processor = crate::cpu_id();
+        let mut bo = crate::sync::backoff::Backoff::new();
         loop {
             match LOCK_OWNER.compare_exchange_weak(
                 NO_PROCESSOR,
@@ -54,7 +55,7 @@ impl<const RW: bool> KernelMapper<RW> {
                 // already owned by this hardware thread
                 Err(id) if id == current_processor.get() => break,
                 // either CAS failed, or some other hardware thread holds the lock
-                Err(_) => core::hint::spin_loop(),
+                Err(_) => bo.spin(),
             }
         }
 
