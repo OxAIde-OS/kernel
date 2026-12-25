@@ -52,6 +52,9 @@ pub struct UserInner {
     /// last response time]
     #[cfg(feature = "wake_diag")]
     diag: [core::sync::atomic::AtomicU64; 5],
+    /// The scheme's socket was closed (its daemon exited): calls fail with
+    /// ENODEV instead of waiting for a response that will never come.
+    dead: core::sync::atomic::AtomicBool,
 }
 
 enum State {
@@ -177,6 +180,73 @@ impl ParsedCqe {
 // was possible. The same should also be done for direct-switch-back.
 const DEF_ALLOW_DIRECT_SWITCH: bool = !cfg!(feature = "no_direct_switch");
 
+static DEBUG_INNERS: spin::Mutex<Vec<Weak<UserInner>>> = spin::Mutex::new(Vec::new());
+
+pub fn register_debug(inner: &Arc<UserInner>) {
+    let mut v = DEBUG_INNERS.lock();
+    v.retain(|w| w.strong_count() > 0);
+    v.push(Arc::downgrade(inner));
+}
+
+/// Lost-wake-up diagnostics (old-tracker#36): per user scheme, the handler, how many requests wait in
+/// its queue unread, and how many callers wait for a response. A caller waiting while the handler idles
+/// shows whether the request is still queued (reader not woken) or was taken and never answered.
+pub fn debug_dump(token: &mut CleanLockToken) {
+    for (scheme, tag, info) in UNWOKEN.lock().iter() {
+        println!("  UNWOKEN response scheme {} tag {}: {}", scheme, tag, info);
+    }
+    let list: Vec<Arc<UserInner>> = DEBUG_INNERS.lock().iter().filter_map(|w| w.upgrade()).collect();
+    for u in list {
+        let todo = u.todo.debug_len(token);
+        let Some(states) = u.states.try_lock(token.token()) else {
+            println!("  scheme {} states locked, todo {:?}", u.scheme_id.get(), todo);
+            continue;
+        };
+        let (mut waiting, mut responded, mut canceling) = (0, 0, 0);
+        let mut who: Vec<(usize, bool, Weak<ContextLock>)> = Vec::new();
+        for (tag, s) in states.iter() {
+            match s {
+                State::Waiting { canceling: c, context, .. } => {
+                    waiting += 1;
+                    if *c {
+                        canceling += 1;
+                    }
+                    if who.len() < 16 {
+                        who.push((tag, *c, context.clone()));
+                    }
+                }
+                State::Responded(_) => responded += 1,
+                _ => {}
+            }
+        }
+        drop(states);
+        for (tag, c, ctx) in who {
+            let info = ctx.upgrade().and_then(|c| {
+                c.try_read(token.token()).map(|g| (g.debug_id, g.pid, g.name.as_str().chars().take(20).collect::<alloc::string::String>(), g.status_reason, g.running))
+            });
+            println!("    scheme {} waiting tag {} canceling {} caller {:?}", u.scheme_id.get(), tag, c, info);
+        }
+        if waiting == 0 && responded == 0 && todo.unwrap_or(0) == 0 {
+            continue;
+        }
+        let handler = u.context.upgrade().and_then(|c| {
+            c.try_read(token.token()).map(|g| {
+                (g.pid, alloc::format!("{}", g.name.as_str().chars().take(30).collect::<alloc::string::String>()), g.status_reason, g.running)
+            })
+        });
+        println!(
+            "  scheme {} handler {:?} todo {:?} waiting {} (canceling {}) responded-unclaimed {} dead {}",
+            u.scheme_id.get(),
+            handler,
+            todo,
+            waiting,
+            canceling,
+            responded,
+            u.dead.load(core::sync::atomic::Ordering::Relaxed)
+        );
+    }
+}
+
 impl UserInner {
     pub fn new(root_id: SchemeId, scheme_id: SchemeId, context: Weak<ContextLock>) -> UserInner {
         UserInner {
@@ -187,6 +257,7 @@ impl UserInner {
             states: Mutex::new(Slab::with_capacity(32)),
             #[cfg(feature = "wake_diag")]
             diag: [const { core::sync::atomic::AtomicU64::new(0) }; 5],
+            dead: core::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -231,6 +302,58 @@ impl UserInner {
                 None => (-2, false),
             });
             let _ = writeln!(out, "  req tag={} {} caller={:?}", tag, kind, cid);
+        }
+    }
+
+    /// The scheme's socket is closed: fail every call still waiting for a
+    /// response with ENODEV and wake its caller, and refuse new calls.
+    /// Without this, a process that was in a call when the daemon died
+    /// (e.g. netstack writing to a USB network adapter that was unplugged)
+    /// blocks forever, and with it everything that talks to that process.
+    pub fn fail_pending(&self, token: &mut CleanLockToken) {
+        self.dead
+            .store(true, core::sync::atomic::Ordering::SeqCst);
+        let mut to_close: Vec<FileDescription> = Vec::new();
+        {
+            let mut states_lock = self.states.lock(token.token());
+            let (states, mut lock_token) = states_lock.token_split();
+            let waiting: Vec<usize> = states
+                .iter()
+                .filter(|(_, state)| matches!(state, State::Waiting { .. }))
+                .map(|(tag, _)| tag)
+                .collect();
+            for tag in waiting {
+                let Some(o) = states.get_mut(tag) else {
+                    continue;
+                };
+                let State::Waiting { context, fds, .. } = mem::replace(o, State::Placeholder)
+                else {
+                    continue;
+                };
+                // The memory the daemon was to release belongs to its own,
+                // dying address space: nothing to unmap here.
+                to_close.extend(
+                    fds.into_iter()
+                        .filter_map(Arc::into_inner)
+                        .map(RwLock::into_inner),
+                );
+                match context.upgrade() {
+                    Some(context) => {
+                        *o = State::Responded(Response::Regular(
+                            Err(Error::new(ENODEV)),
+                            0,
+                            false,
+                        ));
+                        unblock_context(&context, &mut lock_token.token().downgrade());
+                    }
+                    None => {
+                        states.remove(tag);
+                    }
+                }
+            }
+        }
+        for fd in to_close {
+            let _ = fd.try_close(token);
         }
     }
 
@@ -282,6 +405,10 @@ impl UserInner {
         token: &mut CleanLockToken,
         allow_direct_switch: bool,
     ) -> Result<Response> {
+        if self.dead.load(core::sync::atomic::Ordering::SeqCst) {
+            self.states.lock(token.token()).try_remove(sqe.tag as usize);
+            return Err(Error::new(ENODEV));
+        }
         {
             let current_context = context::current();
             current_context
@@ -294,7 +421,16 @@ impl UserInner {
                 self.diag[0].fetch_add(1, core::sync::atomic::Ordering::Relaxed);
             }
             {
-                let mut states = self.states.lock(token.token());
+                let mut states_lock = self.states.lock(token.token());
+                let (states, mut lock_token) = states_lock.token_split();
+                // Checked under the states lock, which fail_pending takes
+                // after setting `dead`: either it sees this waiter, or this
+                // sees `dead`.
+                if self.dead.load(core::sync::atomic::Ordering::SeqCst) {
+                    states.remove(sqe.tag as usize);
+                    unblock_context(&current_context, &mut lock_token.token().downgrade());
+                    return Err(Error::new(ENODEV));
+                }
                 states[sqe.tag as usize] = State::Waiting {
                     context: Arc::downgrade(&current_context),
                     fds,

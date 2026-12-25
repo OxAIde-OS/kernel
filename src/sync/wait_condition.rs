@@ -10,6 +10,9 @@ use crate::{
     sync::{CleanLockToken, LockToken, Mutex, L1, L2, L3},
 };
 
+/// Wakes seen by a waiter still on its wait list without a pending signal (#36).
+pub static SPURIOUS_WAKES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
 #[derive(Debug)]
 pub struct WaitCondition {
     contexts: Mutex<L3, Vec<Weak<ContextLock>>>,
@@ -20,6 +23,11 @@ impl WaitCondition {
         WaitCondition {
             contexts: Mutex::new(Vec::new()),
         }
+    }
+
+    /// Diagnostics (#36): number of registered waiters (None if the list is locked).
+    pub fn debug_waiters(&self, token: &mut CleanLockToken) -> Option<usize> {
+        self.contexts.try_lock(token.token()).map(|g| g.len())
     }
 
     // Notify all waiters
@@ -142,6 +150,8 @@ impl WaitCondition {
                     control.currently_pending_unblocked(pctl) != 0
                 });
                 if !signalled {
+                    let n = SPURIOUS_WAKES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                    if n < 32 || n % 256 == 0 {
                     warn!(
                         "spurious wake: {} waiting on {:?} unblocked by {:?}, status {:?}",
                         context.name,
@@ -149,6 +159,7 @@ impl WaitCondition {
                         context.last_unblock,
                         context.status
                     );
+                    }
                 }
             } else {
                 drop(contexts);

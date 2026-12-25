@@ -116,6 +116,7 @@ struct SwitchResultInner {
 ///
 /// The function also calls the signal handler after switching contexts.
 pub fn tick(token: &mut CleanLockToken) {
+    crate::lockup::beat(token);
     let ticks_cell = &PercpuBlock::current().switch_internals.pit_ticks;
 
     let new_ticks = ticks_cell.get() + 1;
@@ -679,7 +680,7 @@ fn select_next_context(
         // A context charged the "yield penalty" over and over (ping-pong over scheme calls re-enters schedule() every few
         // microseconds, each time with most of the slice unconsumed) ran its vtime tens of seconds ahead of the queue's
         // virtual time and then stayed ineligible for that long (seen as 1-100 s stalls of a scheme client/server pair
-        // next to CPU hogs). Never let a context lead by more than two slices.
+        // next to CPU hogs). Never let a context lead by more than two slices. (old-tracker#18, kernel c569b986)
         {
             let max_lead = (2 * BASE_SLICE_TICKS as u128 * SCALE / weight as u128) as u64;
             let limit = contexts_data.v.saturating_add(max_lead);

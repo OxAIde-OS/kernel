@@ -336,6 +336,7 @@ impl<L: Level, T> Mutex<L, T> {
                         my_percpu.maybe_handle_tlb_shootdown();
                         spin_check(&mut sw, "lock", core::panic::Location::caller(), &self.hold);
                         bo.spin();
+                        crate::lockup::spin_tick(self as *const _ as usize);
                         #[cfg(feature = "busy_panic")]
                         {
                             i -= 1;
@@ -501,6 +502,7 @@ impl<L: Level, T> RwLock<L, T> {
                         my_percpu.maybe_handle_tlb_shootdown();
                         spin_check(&mut sw, "write", core::panic::Location::caller(), &self.hold);
                         bo.spin();
+                        crate::lockup::spin_tick(self as *const _ as usize);
                         #[cfg(feature = "busy_panic")]
                         {
                             i -= 1;
@@ -555,6 +557,7 @@ impl<L: Level, T> RwLock<L, T> {
                         my_percpu.maybe_handle_tlb_shootdown();
                         spin_check(&mut sw, "read", core::panic::Location::caller(), &self.hold);
                         bo.spin();
+                        crate::lockup::spin_tick(self as *const _ as usize);
                         #[cfg(feature = "busy_panic")]
                         {
                             i -= 1;
@@ -593,6 +596,7 @@ impl<L: Level, T> RwLock<L, T> {
                         my_percpu.maybe_handle_tlb_shootdown();
                         spin_check(&mut sw, "upgradeable_read", core::panic::Location::caller(), &self.hold);
                         bo.spin();
+                        crate::lockup::spin_tick(self as *const _ as usize);
                         #[cfg(feature = "busy_panic")]
                         {
                             i -= 1;
@@ -669,6 +673,7 @@ impl<L: Level, T> RwLock<L, T> {
                         my_percpu.maybe_handle_tlb_shootdown();
                         spin_check(&mut sw, "write_arc", core::panic::Location::caller(), &self.hold);
                         bo.spin();
+                        crate::lockup::spin_tick(self as *const _ as usize);
                         #[cfg(feature = "busy_panic")]
                         {
                             i -= 1;
