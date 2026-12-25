@@ -258,6 +258,14 @@ mod imp {
             crate::arch::device::local_apic::the_local_apic().set_lvt_perf(0x400);
             x86::msr::wrmsr(MSR_GLOBAL_CTRL, 1);
         }
+        static LOGGED: AtomicBool = AtomicBool::new(false);
+        if !LOGGED.swap(true, Ordering::Relaxed) {
+            println!(
+                "lockup: PMU NMI watchdog armed: full-width PMC writes {}, period {} ms of unhalted cycles",
+                PMU_FULL_WIDTH.load(Ordering::Relaxed),
+                pmu_period() / TSC_PER_MS.load(Ordering::Relaxed).max(1)
+            );
+        }
     }
 
     /// NMI handler hook: returns true when the NMI was ours (the reporter asked for it, or the PMU watchdog fired).
