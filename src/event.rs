@@ -151,6 +151,16 @@ impl EventQueue {
                 token,
             );
 
+            if event.flags.is_empty() {
+                // Unregistering: events already queued for this registration must not be returned
+                // any more (POSIX epoll semantics; a user-space epoll layer such as tokio frees the
+                // object behind the event's data pointer after epoll_ctl(DEL), so a stale event is a
+                // use-after-free there).
+                let id = event.id;
+                let removed = self.queue.retain(|queued| queued.id != id, token);
+                purge_record(self.id.get(), id, removed);
+            }
+
             let flags = sync(RegKey { scheme, number }, token)?;
             if !flags.is_empty() {
                 trigger(scheme, number, flags, token);
@@ -235,6 +245,9 @@ pub fn register(
     if flags.is_empty() {
         entry.remove(&queue_key);
     } else {
+        // HashMap::insert keeps the OLD key when an equal one exists, and QueueKey equality ignores
+        // `data`: replace the key so a re-registration (epoll_ctl MOD) updates the data token.
+        entry.remove(&queue_key);
         entry.insert(queue_key, flags);
     }
 }
@@ -366,5 +379,53 @@ pub fn trigger_locked(
                 token.token(),
             ) {}
         }
+    }
+}
+
+/// Purge statistics (#36): every DEL that dropped queued events is remembered (last 16) so a wedge dump shows
+/// whether the purge ate events of a queue whose reader is now idle.
+static PURGE_TOTAL: AtomicUsize = AtomicUsize::new(0);
+static PURGE_EVENTS: AtomicUsize = AtomicUsize::new(0);
+static PURGE_LOG: spin::Mutex<[(usize, usize, usize, u128); 16]> = spin::Mutex::new([(0, 0, 0, 0); 16]);
+
+fn purge_record(queue: usize, id: usize, removed: usize) {
+    PURGE_EVENTS.fetch_add(removed, Ordering::Relaxed);
+    let n = PURGE_TOTAL.fetch_add(1, Ordering::Relaxed);
+    if removed > 0 {
+        if let Some(mut log) = PURGE_LOG.try_lock() {
+            log[n % 16] = (queue, id, removed, n as u128);
+        }
+    }
+}
+
+/// Event queue diagnostics for the tcowd-starvation dump (#36). Only try-locks: it runs from the scheduler tick.
+pub fn debug_dump(token: &mut CleanLockToken) {
+    println!(
+        "EVENTQ purge: {} DELs dropped {} queued events in total",
+        PURGE_TOTAL.load(Ordering::Relaxed),
+        PURGE_EVENTS.load(Ordering::Relaxed)
+    );
+    if let Some(log) = PURGE_LOG.try_lock() {
+        for (q, id, n, t) in log.iter() {
+            if *n > 0 {
+                println!("EVENTQ purge: queue {} fd {} dropped {} (DEL #{})", q, id, n, t);
+            }
+        }
+    }
+    let list: alloc::vec::Vec<Arc<EventQueue>> = {
+        let mut t0 = token.token();
+        let Some(q) = QUEUES.try_read(t0.token()) else {
+            println!("EVENTQ: queue list locked");
+            return;
+        };
+        q.values().cloned().collect()
+    };
+    for q in list {
+        let waiters = q.queue.debug_waiters(token);
+        let len = q.queue.debug_len(token);
+        if waiters.unwrap_or(0) == 0 && len.unwrap_or(0) == 0 {
+            continue;
+        }
+        println!("EVENTQ queue {}: readers {:?} queued {:?}", q.id.get(), waiters, len);
     }
 }
