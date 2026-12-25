@@ -90,6 +90,7 @@ impl EventQueue {
                 if !signalled {
                     // `wake` may have been taken or kept by the scheduler: arm it again
                     ctx.write(token.token()).wake = Some(deadline);
+                    crate::syscall::time::note_early_reblock("event timeout", crate::time::monotonic(token), deadline);
                     continue;
                 }
             }

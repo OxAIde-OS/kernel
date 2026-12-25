@@ -2,7 +2,20 @@
 
 use super::pit;
 use crate::acpi::hpet::Hpet;
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use core::time::Duration;
+
+/// Time source for `monotonic_absolute` (OxAIde-OS/kernel#18): with a 64-bit main counter the clock is read
+/// straight from it, `BASE_NS + (counter - C0) * period`. The old formula (`OFFSET`, advanced by the tick ISR,
+/// plus the time since the last comparator match) reads one tick (4 ms) too low in the window between the
+/// hardware match and the ISR (interrupt latency, long irq-off sections), and every deadline computed from such a
+/// reading fires early.
+pub(crate) static COUNTER64: AtomicBool = AtomicBool::new(false);
+pub(crate) static COUNTER_C0: AtomicU64 = AtomicU64::new(0);
+pub(crate) static BASE_NS: AtomicU64 = AtomicU64::new(0);
+/// Virtual address of the main counter and the counter period, kept here so the clock never takes the ACPI lock.
+pub(crate) static COUNTER_ADDR: AtomicUsize = AtomicUsize::new(0);
+pub(crate) static PERIOD_FS: AtomicU64 = AtomicU64::new(0);
 
 const LEG_RT_CNF: u64 = 2;
 const ENABLE_CNF: u64 = 1;
@@ -60,6 +73,25 @@ pub unsafe fn init(hpet: &mut Hpet) -> bool {
         hpet.write_u64(T0_COMPARATOR_OFFSET, counter + divisor);
         // set interval
         hpet.write_u64(T0_COMPARATOR_OFFSET, divisor);
+
+        #[cfg(not(target_arch = "x86"))]
+        if capability & (1 << 13) != 0 {
+            use crate::memory::{PhysicalAddress, RmmA, RmmArch};
+            COUNTER_ADDR.store(
+                RmmA::phys_to_virt(PhysicalAddress::new(
+                    hpet.base_address.address as usize + MAIN_COUNTER_OFFSET,
+                ))
+                .data(),
+                Ordering::Relaxed,
+            );
+            PERIOD_FS.store(period_fs.max(1), Ordering::Relaxed);
+            // The counter is frozen at `counter` until ENABLE_CNF is set below.
+            let mut token = crate::sync::CleanLockToken::new();
+            let base = *crate::time::OFFSET.read(token.token());
+            COUNTER_C0.store(counter, Ordering::Relaxed);
+            BASE_NS.store(base as u64, Ordering::Relaxed);
+            COUNTER64.store(true, Ordering::Release);
+        }
 
         // Enable interrupts from the HPET
         {

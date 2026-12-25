@@ -9,6 +9,17 @@ pub fn monotonic_absolute(token: &mut CleanLockToken) -> u128 {
         return ns;
     }
 
+    if super::device::hpet::COUNTER64.load(core::sync::atomic::Ordering::Acquire) {
+        use core::sync::atomic::Ordering;
+        use super::device::hpet::{BASE_NS, COUNTER_ADDR, COUNTER_C0, PERIOD_FS};
+        let counter = unsafe {
+            core::ptr::read_volatile(COUNTER_ADDR.load(Ordering::Relaxed) as *const u64)
+        };
+        let ticks = counter.wrapping_sub(COUNTER_C0.load(Ordering::Relaxed));
+        return BASE_NS.load(Ordering::Relaxed) as u128
+            + (ticks as u128 * PERIOD_FS.load(Ordering::Relaxed) as u128) / 1_000_000;
+    }
+
     let offset = { *crate::time::OFFSET.read(token.token()) };
     offset + hpet_or_pit()
 }

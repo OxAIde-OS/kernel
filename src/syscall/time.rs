@@ -22,6 +22,17 @@ pub fn clock_gettime(clock: usize, buf: UserSliceWo, token: &mut CleanLockToken)
 }
 
 /// Nanosleep will sleep by switching the current context
+/// Sleeps/timeouts that had to block again because the context was woken before its deadline without a signal
+/// (OxAIde-OS/kernel#18; the clock fix should make this stay 0).
+pub static EARLY_REBLOCKS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+pub fn note_early_reblock(what: &str, now: u128, deadline: u128) {
+    let n = EARLY_REBLOCKS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    if n < 16 || n % 256 == 0 {
+        warn!("early wake #{n}: {what} {} ns before its deadline, blocking again", deadline.saturating_sub(now));
+    }
+}
+
 pub fn nanosleep(
     req_buf: UserSliceRo,
     rem_buf_opt: Option<UserSliceWo>,
@@ -77,6 +88,7 @@ pub fn nanosleep(
         if signalled {
             break true;
         }
+        note_early_reblock("nanosleep", time::monotonic(token), end);
         // spurious wake: sleep the rest
     };
 
