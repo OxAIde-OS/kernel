@@ -192,9 +192,6 @@ pub fn register_debug(inner: &Arc<UserInner>) {
 /// its queue unread, and how many callers wait for a response. A caller waiting while the handler idles
 /// shows whether the request is still queued (reader not woken) or was taken and never answered.
 pub fn debug_dump(token: &mut CleanLockToken) {
-    for (scheme, tag, info) in UNWOKEN.lock().iter() {
-        println!("  UNWOKEN response scheme {} tag {}: {}", scheme, tag, info);
-    }
     let list: Vec<Arc<UserInner>> = DEBUG_INNERS.lock().iter().filter_map(|w| w.upgrade()).collect();
     for u in list {
         let todo = u.todo.debug_len(token);
