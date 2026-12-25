@@ -226,6 +226,16 @@ impl LocalApic {
             }
         }
     }
+    /// LVT performance-monitoring-counter entry (PMI), used by the lockup NMI watchdog.
+    pub unsafe fn set_lvt_perf(&mut self, value: u32) {
+        unsafe {
+            if self.x2 {
+                wrmsr(0x834, u64::from(value));
+            } else {
+                self.write(0x340, value);
+            }
+        }
+    }
     pub unsafe fn lvt_timer(&mut self) -> u32 {
         unsafe {
             if self.x2 {

@@ -228,6 +228,7 @@ pub fn tick(token: &mut CleanLockToken) {
 
 fn dump_tcowd(now: u128, tcowd: &[Arc<ContextLock>], token: &mut CleanLockToken) {
     crate::scheme::user::debug_dump(token);
+    crate::event::debug_dump(token);
     println!("LOSTWAKE tcowd: a tcowd context that ran regularly has not run for 5 s (now {now})");
     for c in tcowd {
         if let Some(g) = c.try_read(token.token()) {
