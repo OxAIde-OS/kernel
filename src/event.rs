@@ -64,14 +64,37 @@ impl EventQueue {
     ) -> Result<usize> {
         // if zero, instant timeout
         let block = timeout > 0;
+        let mut deadline = 0;
         if block {
             let mut time = crate::time::monotonic(token);
             time += timeout as u128 * 1_000_000;
+            deadline = time;
             context::current().write(token.token()).wake = Some(time);
         }
-        let r = self
-            .queue
-            .receive_into_user(buf, block, "EventQueue::read_with_timeout", token);
+        let mut r;
+        loop {
+            r = self
+                .queue
+                .receive_into_user(buf, block, "EventQueue::read_with_timeout", token);
+            // A wakeup before the deadline that no signal explains must not report a timeout or EINTR early
+            // (OxAIde-OS/kernel#18): wait for the rest of the time.
+            if block
+                && matches!(r, Err(Error { errno: EINTR }))
+                && crate::time::monotonic(token) < deadline
+            {
+                let ctx = context::current();
+                let signalled = ctx
+                    .read(token.token())
+                    .sigcontrol()
+                    .is_some_and(|(tctl, pctl, _)| tctl.currently_pending_unblocked(pctl) != 0);
+                if !signalled {
+                    // `wake` may have been taken or kept by the scheduler: arm it again
+                    ctx.write(token.token()).wake = Some(deadline);
+                    continue;
+                }
+            }
+            break;
+        }
         match (r, block) {
             (Ok(r), _) => {
                 if block {

@@ -36,29 +36,49 @@ pub fn nanosleep(
     let start = time::monotonic(token);
     let end = start + req.to_nanos();
 
-    {
-        let context_lock = context::current();
-        let context = context_lock.upgradeable_read(token.token());
-
-        if let Some((tctl, pctl, _)) = context.sigcontrol()
-            && tctl.currently_pending_unblocked(pctl) != 0
+    // Sleep until `end`. A wakeup before the deadline that no signal explains (any `unblock` of the context:
+    // OxAIde-OS/kernel#18) must not end the sleep: block again for the remainder.
+    let was_interrupted = loop {
         {
-            return Err(Error::new(EINTR));
+            let context_lock = context::current();
+            let context = context_lock.upgradeable_read(token.token());
+
+            if let Some((tctl, pctl, _)) = context.sigcontrol()
+                && tctl.currently_pending_unblocked(pctl) != 0
+            {
+                return Err(Error::new(EINTR));
+            }
+            let mut context = context.upgrade();
+            context.wake = Some(end);
+            context.block("nanosleep");
         }
-        let mut context = context.upgrade();
-        context.wake = Some(end);
-        context.block("nanosleep");
-    }
 
-    // TODO: The previous wakeup reason was most likely signals, but is there any other possible
-    // reason?
-    context::switch(token);
+        context::switch(token);
 
-    let was_interrupted = context::current()
-        .write(token.token())
-        .wake
-        .take()
-        .is_some();
+        // The scheduler clears `wake` when the deadline passed.
+        let early = context::current()
+            .write(token.token())
+            .wake
+            .take()
+            .is_some();
+        if !early {
+            break false;
+        }
+        if time::monotonic(token) >= end {
+            break false;
+        }
+        let signalled = {
+            let context_lock = context::current();
+            let context = context_lock.read(token.token());
+            context
+                .sigcontrol()
+                .is_some_and(|(tctl, pctl, _)| tctl.currently_pending_unblocked(pctl) != 0)
+        };
+        if signalled {
+            break true;
+        }
+        // spurious wake: sleep the rest
+    };
 
     if let Some(rem_buf) = rem_buf_opt {
         let current = time::monotonic(token);
