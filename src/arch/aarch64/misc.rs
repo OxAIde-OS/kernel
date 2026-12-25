@@ -51,6 +51,8 @@ pub(crate) unsafe fn install(frame: &RaiiFrame) {
 pub(crate) unsafe fn install_address(virt: *mut PercpuBlock) {
     unsafe {
         crate::arch::device::cpu::registers::control_regs::tpidr_el1_write(virt as u64);
+        // Runs on the BSP and on every AP as it installs its per-CPU block.
+        crate::arch::device::cpu::registers::control_regs::cntkctl_el1_init();
         crate::percpu::init_tlb_shootdown((*virt).cpu_id, virt);
     }
 }
