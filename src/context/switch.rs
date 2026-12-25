@@ -128,6 +128,22 @@ pub fn tick(token: &mut CleanLockToken) {
     }
 }
 
+/// aarch64: program this CPU's one-shot timer for the earliest sleeping context in its run queue
+/// (kernel#16). No-op elsewhere.
+pub fn arm_local_deadline() {
+    #[cfg(target_arch = "aarch64")]
+    {
+        let first = PercpuBlock::current()
+            .switch_internals
+            .run_queue
+            .lock()
+            .timers
+            .first()
+            .map(|t| t.0);
+        crate::arch::device::generic_timer::set_rq_deadline(first);
+    }
+}
+
 /// Finishes the context switch by clearing any temporary data and resetting the lock.
 ///
 /// This function is called after a context switch is completed to perform cleanup, including
@@ -212,6 +228,7 @@ pub fn switch(token: &mut CleanLockToken) -> SwitchResult {
     let schedule_time = crate::time::monotonic(token);
 
     let r = switch_inner(percpu, schedule_time, token);
+    arm_local_deadline();
     PercpuBlock::current().set_crumb(4, 0);
     r
 }
@@ -1285,6 +1302,8 @@ fn try_direct_switch_back_once(
             ));
         }
     }
+
+    arm_local_deadline();
 
     let was_idle = Arc::ptr_eq(
         ArcContextLockWriteGuard::rwlock(&prev_guard),

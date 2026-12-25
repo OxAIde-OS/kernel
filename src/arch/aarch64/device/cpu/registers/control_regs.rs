@@ -221,3 +221,23 @@ pub unsafe fn mpidr() -> u64 {
         ret
     }
 }
+
+pub unsafe fn cntpct_el0() -> u64 {
+    unsafe {
+        let ret: u64;
+        asm!("isb", "mrs {}, cntpct_el0", out(reg) ret, options(nomem, nostack));
+        ret
+    }
+}
+
+pub unsafe fn ptmr_cval_write(val: u64) {
+    unsafe {
+        asm!("msr cntp_cval_el0, {}", in(reg) val);
+    }
+}
+
+pub unsafe fn vtmr_cval_write(val: u64) {
+    unsafe {
+        asm!("msr cntv_cval_el0, {}", in(reg) val);
+    }
+}
