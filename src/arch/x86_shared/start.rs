@@ -202,6 +202,7 @@ fn continue_after_kmain_stack(
 
             // Activate memory logging
             crate::log::init();
+            crate::lockup::init();
 
             // Initialize miscellaneous processor features
             #[cfg(target_arch = "x86_64")]

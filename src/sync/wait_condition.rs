@@ -10,6 +10,9 @@ use crate::{
     sync::{CleanLockToken, LockToken, Mutex, L1, L2, L3},
 };
 
+/// Wakes seen by a waiter still on its wait list without a pending signal (#36).
+pub static SPURIOUS_WAKES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
 #[derive(Debug)]
 pub struct WaitCondition {
     contexts: Mutex<L3, Vec<Weak<ContextLock>>>,
@@ -20,6 +23,11 @@ impl WaitCondition {
         WaitCondition {
             contexts: Mutex::new(Vec::new()),
         }
+    }
+
+    /// Diagnostics (#36): number of registered waiters (None if the list is locked).
+    pub fn debug_waiters(&self, token: &mut CleanLockToken) -> Option<usize> {
+        self.contexts.try_lock(token.token()).map(|g| g.len())
     }
 
     // Notify all waiters
@@ -87,6 +95,7 @@ impl WaitCondition {
         reason: &'static str,
         token: &'a mut LockToken<'a, L2>,
     ) -> bool {
+        let mut had_deadline = false;
         let current_context_ptr = {
             let current_context_ref = context::current();
             // Avoid a context switch between blocking ourselves and adding
@@ -102,6 +111,7 @@ impl WaitCondition {
                 {
                     return false;
                 }
+                had_deadline = context.wake.is_some();
                 context.upgrade().block(reason);
             }
 
@@ -141,9 +151,12 @@ impl WaitCondition {
                 let signalled = context.sigcontrol().is_some_and(|(control, pctl, _)| {
                     control.currently_pending_unblocked(pctl) != 0
                 });
-                // A timed wait that expired is the normal way out of read_with_timeout/poll: only warn for a real
-                // wake-up that carries neither a signal nor a timeout.
-                if !signalled && !context.woke_by_timeout {
+                // The scheduler clears `wake` when the deadline of a timed wait (poll, event queue read with a
+                // timeout) passes: that is the normal timeout wake-up, not a spurious one.
+                let timed_out = had_deadline && context.wake.is_none();
+                if !signalled && !timed_out {
+                    let n = SPURIOUS_WAKES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                    if n < 32 || n % 256 == 0 {
                     warn!(
                         "spurious wake: {} waiting on {:?} unblocked by {:?}, status {:?}",
                         context.name,
@@ -151,6 +164,7 @@ impl WaitCondition {
                         context.last_unblock,
                         context.status
                     );
+                    }
                 }
             } else {
                 drop(contexts);

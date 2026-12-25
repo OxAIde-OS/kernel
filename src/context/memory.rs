@@ -2588,6 +2588,11 @@ fn cow(
     // vaddr. Covers every cow() caller (write fault, fork's CowToShared/SharedToCow, borrow).
     crate::syscall::futex::note_remap(old_frame.base());
 
+    // The old frame stops backing (at least) one virtual address of the caller's address space:
+    // futex waiters keyed by its physical address would never be woken by a FUTEX_WAKE on the
+    // vaddr. Covers every cow() caller (write fault, fork's CowToShared/SharedToCow, borrow).
+    crate::syscall::futex::note_remap(old_frame.base());
+
     Ok(CowResult {
         new_frame,
         old_frame: Some(old_frame),

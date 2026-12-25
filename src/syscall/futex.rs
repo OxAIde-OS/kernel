@@ -39,6 +39,54 @@ type FutexList = HashMap<PhysicalAddress, Vec<FutexEntry>>;
 pub struct FutexEntry {
     // Context to wake up, and compare address spaces.
     context_lock: Weak<ContextLock>,
+    // For the lost-wake-up detector (old-tracker#36): value the waiter expects, its width, and when it went to sleep.
+    expected: u64,
+    wide: bool,
+    since: u128,
+}
+
+/// Lost-wake-up detector: waiters older than 2 s whose futex word no longer holds the value they
+/// wait on. A real FUTEX_WAKE would have removed them. Returns (context, phys, expected, found).
+/// Is this context registered as a waiter in the futex table? (None: table busy)
+pub fn is_registered(ctx: &Arc<ContextLock>, token: &mut CleanLockToken) -> Option<bool> {
+    let futexes = FUTEXES.try_lock(token.token())?;
+    Some(futexes.values().any(|v| {
+        v.iter().any(|e| e.context_lock.upgrade().is_some_and(|c| Arc::ptr_eq(&c, ctx)))
+    }))
+}
+
+pub fn sweep_changed_words(
+    now: u128,
+    token: &mut CleanLockToken,
+) -> Vec<(Arc<ContextLock>, usize, u64, u64)> {
+    let mut out = Vec::new();
+    let Some(futexes) = FUTEXES.try_lock(token.token()) else {
+        return out;
+    };
+    for (phys, entries) in futexes.iter() {
+        let accessible = crate::memory::RmmA::phys_to_virt(*phys).data();
+        for e in entries {
+            if now < e.since + 2_000_000_000 {
+                continue;
+            }
+            let found = if e.wide {
+                #[cfg(target_has_atomic = "64")]
+                unsafe {
+                    (*(accessible as *const core::sync::atomic::AtomicU64)).load(Ordering::SeqCst)
+                }
+                #[cfg(not(target_has_atomic = "64"))]
+                {
+                    continue;
+                }
+            } else {
+                u64::from(unsafe { (*(accessible as *const AtomicU32)).load(Ordering::SeqCst) })
+            };
+            if found != e.expected && let Some(c) = e.context_lock.upgrade() {
+                out.push((c, phys.data(), e.expected, found));
+            }
+        }
+    }
+    out
 }
 
 // TODO: Process-private futexes? In that case, put the futex table in each AddrSpace, or just
@@ -58,8 +106,44 @@ static FUTEXES: Mutex<L1, FutexList> =
 static REMAPPED: spin::Mutex<Vec<PhysicalAddress>> = spin::Mutex::new(Vec::new());
 static REMAPPED_OVERFLOW: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
+/// Pages (frame bases) that may have futex waiters. note_remap ignores every other frame: fork-heavy
+/// load replaces thousands of frames a second, and recording them all made every futex() call scan
+/// the table (or wake every waiter on overflow). Inserted when a waiter registers, removed when its
+/// page is recorded as remapped (its waiters are all woken then); rebuilt from the table when it grows.
+static WAITED: spin::Mutex<alloc::collections::BTreeSet<usize>> =
+    spin::Mutex::new(alloc::collections::BTreeSet::new());
+
+/// Lock-free pre-filter for note_remap (hot: every CoW break): one bit per hashed waited page. Set when a
+/// waiter registers; stale bits only cost a WAITED lookup.
+static WBITS: [core::sync::atomic::AtomicU64; 1024] =
+    [const { core::sync::atomic::AtomicU64::new(0) }; 1024];
+/// Set when REMAPPED has entries, so futex() calls do not touch the shared lock on the common path.
+static REMAP_DIRTY: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+fn wbit(page: usize) -> (usize, u64) {
+    let h = ((page >> 12) as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 48; // 16 bits
+    ((h >> 6) as usize, 1u64 << (h & 63))
+}
+
 pub fn note_remap(old: PhysicalAddress) {
+    let page = old.data() & !0xfff;
+    let (i, m) = wbit(page);
+    if WBITS[i].load(Ordering::Relaxed) & m == 0 {
+        return;
+    }
+    {
+        let mut w = WAITED.lock();
+        if !w.remove(&page) {
+            return;
+        }
+        if w.is_empty() {
+            for b in WBITS.iter() {
+                b.store(0, Ordering::Relaxed);
+            }
+        }
+    }
     let mut v = REMAPPED.lock();
+    REMAP_DIRTY.store(true, Ordering::Release);
     if v.len() >= 4096 {
         REMAPPED_OVERFLOW.store(true, Ordering::Relaxed);
     } else {
@@ -68,6 +152,10 @@ pub fn note_remap(old: PhysicalAddress) {
 }
 
 fn wake_remapped(token: &mut CleanLockToken) {
+    if !REMAP_DIRTY.load(Ordering::Acquire) {
+        return;
+    }
+    REMAP_DIRTY.store(false, Ordering::Relaxed);
     let overflow = REMAPPED_OVERFLOW.swap(false, Ordering::Relaxed);
     let list = {
         let mut v = REMAPPED.lock();
@@ -240,6 +328,7 @@ pub fn futex(
                 }
 
                 // Target target_physaddr
+                let since_ns = crate::time::monotonic(token);
                 let futexes = FUTEXES.lock(token.token());
                 let (mut futexes, mut lock_token) = futexes.into_split();
                 futexes
@@ -247,7 +336,29 @@ pub fn futex(
                     .or_insert_with(Vec::new)
                     .push(FutexEntry {
                         context_lock: Arc::downgrade(&context_lock),
+                        expected: if op == FUTEX_WAIT { u64::from(val as u32) } else { val as u64 },
+                        wide: op != FUTEX_WAIT,
+                        since: since_ns,
                     });
+                {
+                    let mut w = WAITED.lock();
+                    let page = target_physaddr.data() & !0xfff;
+                    w.insert(page);
+                    let (bi, bm) = wbit(page);
+                    WBITS[bi].fetch_or(bm, Ordering::Relaxed);
+                    if w.len() > 4096 {
+                        w.clear();
+                        for b in WBITS.iter() {
+                            b.store(0, Ordering::Relaxed);
+                        }
+                        for k in futexes.keys() {
+                            let pg = k.data() & !0xfff;
+                            w.insert(pg);
+                            let (bi, bm) = wbit(pg);
+                            WBITS[bi].fetch_or(bm, Ordering::Relaxed);
+                        }
+                    }
+                }
 
                 // Now rearcquire again to read
                 let addr_space_guard = current_addrsp.acquire_read(lock_token.downgrade());

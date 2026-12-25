@@ -36,10 +36,12 @@ pub fn resource(token: &mut CleanLockToken) -> Result<Vec<u8>> {
         futex_subcribers: {futex_subs}\n\
         idling_cpu_count: {idling_cpu}\n\
         pipe_subcribers: {pipe_subs}\n\
-        timeout_subscribers: {timeout_subs}\n",
+        timeout_subscribers: {timeout_subs}\n\
+        spurious_wakes: {}\n",
         get_cpu_stats(),
         get_irq_stats(),
         get_contexts_count(),
+        crate::sync::wait_condition::SPURIOUS_WAKES.load(core::sync::atomic::Ordering::Relaxed),
     );
 
     #[cfg(feature = "heap_stats")]

@@ -117,6 +117,7 @@ struct SwitchResultInner {
 ///
 /// The function also calls the signal handler after switching contexts.
 pub fn tick(token: &mut CleanLockToken) {
+    crate::lockup::beat(token);
     let ticks_cell = &PercpuBlock::current().switch_internals.pit_ticks;
 
     let new_ticks = ticks_cell.get() + 1;
@@ -126,6 +127,22 @@ pub fn tick(token: &mut CleanLockToken) {
     if new_ticks >= TICK_INTERVAL as usize {
         switch(token);
         crate::context::signal::signal_handler(token);
+    }
+}
+
+/// aarch64: program this CPU's one-shot timer for the earliest sleeping context in its run queue
+/// (kernel#16). No-op elsewhere.
+pub fn arm_local_deadline() {
+    #[cfg(target_arch = "aarch64")]
+    {
+        let first = PercpuBlock::current()
+            .switch_internals
+            .run_queue
+            .lock()
+            .timers
+            .first()
+            .map(|t| t.0);
+        crate::arch::device::generic_timer::set_rq_deadline(first);
     }
 }
 
@@ -213,6 +230,7 @@ pub fn switch(token: &mut CleanLockToken) -> SwitchResult {
     let schedule_time = crate::time::monotonic(token);
 
     let r = switch_inner(percpu, schedule_time, token);
+    arm_local_deadline();
     PercpuBlock::current().set_crumb(4, 0);
     r
 }
@@ -681,7 +699,7 @@ fn select_next_context(
         // A context charged the "yield penalty" over and over (ping-pong over scheme calls re-enters schedule() every few
         // microseconds, each time with most of the slice unconsumed) ran its vtime tens of seconds ahead of the queue's
         // virtual time and then stayed ineligible for that long (seen as 1-100 s stalls of a scheme client/server pair
-        // next to CPU hogs). Never let a context lead by more than two slices.
+        // next to CPU hogs). Never let a context lead by more than two slices. (old-tracker#18, kernel c569b986)
         {
             let max_lead = (2 * BASE_SLICE_TICKS as u128 * SCALE / weight as u128) as u64;
             let limit = contexts_data.v.saturating_add(max_lead);
@@ -1287,6 +1305,8 @@ fn try_direct_switch_back_once(
             ));
         }
     }
+
+    arm_local_deadline();
 
     let was_idle = Arc::ptr_eq(
         ArcContextLockWriteGuard::rwlock(&prev_guard),

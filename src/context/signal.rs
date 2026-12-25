@@ -79,6 +79,42 @@ pub fn signal_handler(token: &mut CleanLockToken) {
     );
 }
 
+/// Raise a synchronous fault as a thread-directed POSIX signal (`signo` is the 1-based number),
+/// through the normal signal path: set the pending bit in the thread's sigcontrol and redirect
+/// the user context to the signal entry. Returns false when that cannot work (no signal runtime,
+/// the signal is blocked, delivery is inhibited, or the fault happened while handling an
+/// exception); the caller then ends the thread as an unhandled exception. A blocked fault signal
+/// is not forced open: re-executing the faulting instruction would only fault again forever.
+pub fn raise_fault_signal(signo: usize, esr: usize, addr: usize) -> bool {
+    let mut token = unsafe { CleanLockToken::new() };
+    let current = context::current();
+    {
+        let context = current.read(token.token());
+        let Some((tctl, _pctl, st)) = context.sigcontrol() else {
+            return false;
+        };
+        if st.user_handler.get() == 0 || signo == 0 || signo > 32 {
+            return false;
+        }
+        let bit = 1u64 << (signo - 1);
+        if tctl.word[0].load(Ordering::Acquire) & (bit << 32) == 0 {
+            return false;
+        }
+        let flags = SigcontrolFlags::from_bits_retain(tctl.control_flags.load(Ordering::Acquire));
+        if flags.intersects(SigcontrolFlags::INHIBIT_DELIVERY | SigcontrolFlags::HANDLING_EXCEPTION)
+        {
+            return false;
+        }
+        // Fault details for si_addr / si_code (relibc consumes and clears saved_excp_code).
+        tctl.saved_excp_addr.set(addr);
+        tctl.saved_excp_code.set(esr);
+        tctl.word[0].fetch_or(bit, Ordering::Release);
+    }
+    drop(current);
+    signal_handler(&mut token);
+    true
+}
+
 // TODO: move print logs from callers to this function
 pub fn excp_handler(excp: syscall::Exception) {
     let mut token = unsafe { CleanLockToken::new() };

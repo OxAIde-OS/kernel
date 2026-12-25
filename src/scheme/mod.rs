@@ -271,6 +271,7 @@ impl SchemeList {
 
         let root_id = SchemeId(SCHEME_LIST_ID.load(Ordering::Relaxed));
         let inner = Arc::new(UserInner::new(root_id, id, context));
+        user::register_debug(&inner);
         let new_scheme = Handle::Scheme(KernelSchemes::User(UserScheme::new(inner)));
         assert!(handles.insert(id, new_scheme).is_none());
         Ok(id)
@@ -281,10 +282,12 @@ impl SchemeList {
         let scheme = handles().write(token.token()).remove(&SchemeId(id));
 
         assert!(scheme.is_some());
-        if let Some(Handle::Scheme(KernelSchemes::User(user))) = scheme
-            && let Some(user) = Arc::into_inner(user.inner)
-        {
-            user.into_drop(token);
+        if let Some(Handle::Scheme(KernelSchemes::User(user))) = scheme {
+            // Callers still waiting on the dead scheme get ENODEV now.
+            user.inner.fail_pending(token);
+            if let Some(user) = Arc::into_inner(user.inner) {
+                user.into_drop(token);
+            }
         }
     }
 }

@@ -302,6 +302,22 @@ unsafe impl GlobalAlloc for Allocator {
             self.dealloc_dispatch(ptr, layout)
         }
     }
+
+    // oxaide/surface-pro3 201af10a: the default realloc calls alloc/dealloc through `&self`; with rustc 1.98 / LLVM 21
+    // ThinLTO, dead-argument elimination turned that `&self` into poison and deleted the null-check/copy/dealloc path as
+    // UB (Vec shrink -> raw_vec::handle_error at boot). Allocator is a ZST: use a fresh value instead of `self`.
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        unsafe {
+            let a = Allocator;
+            let new_layout = Layout::from_size_align_unchecked(new_size, layout.align());
+            let new_ptr = GlobalAlloc::alloc(&a, new_layout);
+            if !new_ptr.is_null() {
+                core::ptr::copy_nonoverlapping(ptr, new_ptr, core::cmp::min(layout.size(), new_size));
+                GlobalAlloc::dealloc(&a, ptr, layout);
+            }
+            new_ptr
+        }
+    }
 }
 
 impl Allocator {
