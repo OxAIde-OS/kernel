@@ -95,6 +95,7 @@ impl WaitCondition {
         reason: &'static str,
         token: &'a mut LockToken<'a, L2>,
     ) -> bool {
+        let mut had_deadline = false;
         let current_context_ptr = {
             let current_context_ref = context::current();
             // Avoid a context switch between blocking ourselves and adding
@@ -110,6 +111,7 @@ impl WaitCondition {
                 {
                     return false;
                 }
+                had_deadline = context.wake.is_some();
                 context.upgrade().block(reason);
             }
 
@@ -149,7 +151,10 @@ impl WaitCondition {
                 let signalled = context.sigcontrol().is_some_and(|(control, pctl, _)| {
                     control.currently_pending_unblocked(pctl) != 0
                 });
-                if !signalled {
+                // The scheduler clears `wake` when the deadline of a timed wait (poll, event queue read with a
+                // timeout) passes: that is the normal timeout wake-up, not a spurious one.
+                let timed_out = had_deadline && context.wake.is_none();
+                if !signalled && !timed_out {
                     let n = SPURIOUS_WAKES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
                     if n < 32 || n % 256 == 0 {
                     warn!(
