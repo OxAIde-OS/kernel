@@ -17,6 +17,8 @@ struct Timeout {
     pub event_id: usize,
     pub clock: usize,
     pub time: u128,
+    /// CPU that registered the timeout; its timer is programmed for the deadline (aarch64).
+    pub owner: usize,
 }
 
 type Registry = VecDeque<Timeout>;
@@ -39,13 +41,51 @@ pub fn register(
     time: TimeSpec,
     token: &mut CleanLockToken,
 ) {
-    let mut registry = registry(token.token());
-    registry.push_back(Timeout {
-        scheme_id,
-        event_id,
-        clock,
-        time: time.to_nanos(),
-    });
+    let owner = crate::cpu_id().get() as usize;
+    {
+        let mut registry = registry(token.token());
+        registry.push_back(Timeout {
+            scheme_id,
+            event_id,
+            clock,
+            time: time.to_nanos(),
+            owner,
+        });
+    }
+    #[cfg(target_arch = "aarch64")]
+    if let Some(mono) = monotonic_deadline(clock, time.to_nanos(), token) {
+        crate::arch::device::generic_timer::note_deadline(mono);
+    }
+}
+
+/// Monotonic-clock nanosecond time at which a timeout on `clock` expires.
+#[cfg(target_arch = "aarch64")]
+fn monotonic_deadline(clock: usize, time: u128, token: &mut CleanLockToken) -> Option<u128> {
+    match clock {
+        CLOCK_MONOTONIC => Some(time),
+        CLOCK_REALTIME => {
+            let start = *time::START.lock(token.token());
+            Some(time.saturating_sub(start))
+        }
+        _ => None,
+    }
+}
+
+/// Earliest expiry (CNTPCT counts) among the timeouts owned by `cpu`, u64::MAX if none.
+#[cfg(target_arch = "aarch64")]
+pub fn next_deadline_for(cpu: usize, token: &mut CleanLockToken) -> u64 {
+    let start = *time::START.lock(token.token());
+    let registry = registry(token.token());
+    let mut best = u64::MAX;
+    for t in registry.iter().filter(|t| t.owner == cpu) {
+        let mono = match t.clock {
+            CLOCK_MONOTONIC => t.time,
+            CLOCK_REALTIME => t.time.saturating_sub(start),
+            _ => continue,
+        };
+        best = best.min(crate::arch::device::generic_timer::ns_to_counts(mono));
+    }
+    best
 }
 
 pub fn trigger(token: &mut CleanLockToken) {

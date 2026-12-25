@@ -37,6 +37,87 @@ struct TimerConfig {
 
 static TIMER: Once<TimerConfig> = Once::new();
 
+// One-shot deadlines on top of the periodic scheduler tick (kernel#16). All values are in CNTPCT counts
+// (the domain `monotonic_absolute` uses). The comparator is programmed to min(next periodic tick,
+// earliest timeout owned by this CPU); every access is on the owning CPU with IRQs masked.
+use core::sync::atomic::{AtomicU64, Ordering};
+use syscall::MAX_CPU_COUNT;
+static NEXT_TICK: [AtomicU64; MAX_CPU_COUNT as usize] = [const { AtomicU64::new(0) }; MAX_CPU_COUNT as usize];
+static DEADLINE: [AtomicU64; MAX_CPU_COUNT as usize] = [const { AtomicU64::new(u64::MAX) }; MAX_CPU_COUNT as usize];
+/// Shortest distance a deadline is programmed ahead of "now" (20 us), so an already-expired or very near
+/// deadline cannot cause an interrupt storm or a missed compare.
+/// Earliest wake-up time of a sleeping context on this CPU's run queue (nanosleep, futex/poll timeout).
+static RQ_DEADLINE: [AtomicU64; MAX_CPU_COUNT as usize] = [const { AtomicU64::new(u64::MAX) }; MAX_CPU_COUNT as usize];
+const MIN_AHEAD_DIV: u64 = 50_000;
+
+fn now_p() -> u64 {
+    unsafe { control_regs::cntpct_el0() }
+}
+
+/// Convert a monotonic nanosecond time to CNTPCT counts.
+pub(crate) fn ns_to_counts(ns: u128) -> u64 {
+    match TIMER.get() {
+        Some(c) => (ns * u128::from(c.clk_freq) / 1_000_000_000).min(u128::from(u64::MAX - 1)) as u64,
+        None => u64::MAX,
+    }
+}
+
+/// A timeout owned by the calling CPU was registered for monotonic time `mono_ns`: pull this CPU's
+/// comparator in if it is earlier than what is programmed.
+pub(crate) fn note_deadline(mono_ns: u128) {
+    let Some(config) = TIMER.get() else { return };
+    let cnt = ns_to_counts(mono_ns);
+    let me = crate::cpu_id().get() as usize;
+    let daif: u64;
+    unsafe { core::arch::asm!("mrs {}, daif", "msr daifset, #2", out(reg) daif) };
+    if cnt < DEADLINE[me].load(Ordering::Relaxed) {
+        DEADLINE[me].store(cnt, Ordering::Relaxed);
+        program_cval(config);
+    }
+    unsafe { core::arch::asm!("msr daif, {}", in(reg) daif) };
+}
+
+/// Recompute and publish this CPU's next owned deadline after a trigger pass.
+fn set_deadline(cnt: u64) {
+    DEADLINE[crate::cpu_id().get() as usize].store(cnt, Ordering::Relaxed);
+}
+
+/// Called by the scheduler on this CPU (IRQs masked) with the earliest wake-up time in its run queue.
+pub(crate) fn set_rq_deadline(mono_ns: Option<u128>) {
+    let Some(config) = TIMER.get() else { return };
+    let cnt = mono_ns.map_or(u64::MAX, ns_to_counts);
+    let daif: u64;
+    unsafe { core::arch::asm!("mrs {}, daif", "msr daifset, #2", out(reg) daif) };
+    RQ_DEADLINE[crate::cpu_id().get() as usize].store(cnt, Ordering::Relaxed);
+    program_cval(config);
+    unsafe { core::arch::asm!("msr daif, {}", in(reg) daif) };
+}
+
+fn program_cval(config: &TimerConfig) {
+    let me = crate::cpu_id().get() as usize;
+    let now = now_p();
+    let tick = NEXT_TICK[me].load(Ordering::Relaxed);
+    let dl = DEADLINE[me].load(Ordering::Relaxed).min(RQ_DEADLINE[me].load(Ordering::Relaxed));
+    let floor = now + u64::from(config.clk_freq) / MIN_AHEAD_DIV;
+    let target = if dl < tick { dl.max(floor) } else { tick };
+    // CNTV runs behind CNTP by CNTVOFF.
+    let off = if config.use_virtual {
+        now.wrapping_sub(unsafe { control_regs::cntvct_el0() })
+    } else {
+        0
+    };
+    let cval = target.wrapping_sub(off);
+    if config.use_virtual {
+        unsafe { control_regs::vtmr_cval_write(cval) };
+    } else {
+        unsafe { control_regs::ptmr_cval_write(cval) };
+    }
+    let mut ctrl = read_ctrl(config);
+    ctrl.insert(TimerCtrlFlags::ENABLE);
+    ctrl.remove(TimerCtrlFlags::IMASK);
+    write_ctrl(config, ctrl);
+}
+
 pub(crate) fn ready() -> bool {
     TIMER.get().is_some()
 }
@@ -190,15 +271,9 @@ fn write_ctrl(config: &TimerConfig, ctrl: TimerCtrlFlags) {
 }
 
 fn program_current(config: &TimerConfig) {
-    if config.use_virtual {
-        unsafe { control_regs::vtmr_tval_write(config.reload_count) };
-    } else {
-        unsafe { control_regs::ptmr_tval_write(config.reload_count) };
-    }
-    let mut ctrl = read_ctrl(config);
-    ctrl.insert(TimerCtrlFlags::ENABLE);
-    ctrl.remove(TimerCtrlFlags::IMASK);
-    write_ctrl(config, ctrl);
+    let me = crate::cpu_id().get() as usize;
+    NEXT_TICK[me].store(now_p() + u64::from(config.reload_count), Ordering::Relaxed);
+    program_cval(config);
 }
 
 pub(crate) fn handle(hwirq: u32, raw_iar: u32, token: &mut CleanLockToken) -> bool {
@@ -216,15 +291,29 @@ pub(crate) fn handle(hwirq: u32, raw_iar: u32, token: &mut CleanLockToken) -> bo
     #[cfg(feature = "hang_diag")]
     heartbeat(cpu_id);
 
-    if cpu_id == crate::cpu_set::LogicalCpuId::BSP {
-        *time::OFFSET.write(token.token()) += config.clk_freq as u128;
+    let me = cpu_id.get() as usize;
+    let now = now_p();
+    let reload = u64::from(config.reload_count);
+    let next = NEXT_TICK[me].load(Ordering::Relaxed);
+    let tick_due = now >= next;
+    if tick_due {
+        // Advance by whole periods: keeps the phase and skips ticks that were missed.
+        NEXT_TICK[me].store(next + reload * ((now - next) / reload + 1), Ordering::Relaxed);
+    }
+    let dl_due = now >= DEADLINE[me].load(Ordering::Relaxed);
+    if dl_due {
+        DEADLINE[me].store(u64::MAX, Ordering::Relaxed);
+    }
+    let rq_due = now >= RQ_DEADLINE[me].load(Ordering::Relaxed);
+    if rq_due {
+        RQ_DEADLINE[me].store(u64::MAX, Ordering::Relaxed);
     }
 
     // The GIC CPU interface is local to the CPU which acknowledged this
     // interrupt. Complete it and re-arm the local timer before tick() can
     // switch to a context which may subsequently resume on another CPU.
     irqchip::end_root(raw_iar);
-    program_current(config);
+    program_cval(config);
     #[cfg(feature = "hang_diag")]
     {
         let me = crate::percpu::PercpuBlock::current();
@@ -239,15 +328,32 @@ pub(crate) fn handle(hwirq: u32, raw_iar: u32, token: &mut CleanLockToken) -> bo
         );
     }
 
-    if cpu_id == crate::cpu_set::LogicalCpuId::BSP {
+    let bsp = cpu_id == crate::cpu_set::LogicalCpuId::BSP;
+    if tick_due && bsp {
+        *time::OFFSET.write(token.token()) += config.clk_freq as u128;
+    }
+    if (tick_due && bsp) || dl_due {
         timeout::trigger(token);
+        // Next timeout owned by this CPU (None -> only the periodic tick).
+        set_deadline(timeout::next_deadline_for(me, token));
+        program_cval(config);
+    }
+    if tick_due && bsp {
         super::serial::poll_rx(token);
 
         if let Ok(irq) = u16::try_from(config.virq) {
             irq_trigger(irq, token);
         }
     }
-    context::switch::tick(token);
+    if tick_due {
+        context::switch::tick(token);
+    } else if rq_due || dl_due {
+        // A sleeping context's deadline passed between ticks: run the scheduler so it wakes now.
+        context::switch::switch(token);
+        crate::context::signal::signal_handler(token);
+    }
+    // The scheduler re-arms before it switches away; this covers the no-switch paths.
+    context::switch::arm_local_deadline();
     true
 }
 
