@@ -13,6 +13,9 @@ use crate::{
 /// Wakes seen by a waiter still on its wait list without a pending signal (#36).
 pub static SPURIOUS_WAKES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
+/// Of those, wakes that did not go through `unblock_no_ipi` (`last_unblock` is None).
+pub static SPURIOUS_WAKES_NONE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
 #[derive(Debug)]
 pub struct WaitCondition {
     contexts: Mutex<L3, Vec<Weak<ContextLock>>>,
@@ -156,14 +159,23 @@ impl WaitCondition {
                 let timed_out = had_deadline && context.wake.is_none();
                 if !signalled && !timed_out {
                     let n = SPURIOUS_WAKES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                    if context.last_unblock.is_none() {
+                        SPURIOUS_WAKES_NONE.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                    }
                     if n < 32 || n % 256 == 0 {
-                    warn!(
-                        "spurious wake: {} waiting on {:?} unblocked by {:?}, status {:?}",
-                        context.name,
-                        reason,
-                        context.last_unblock,
-                        context.status
-                    );
+                        warn!(
+                            "spurious wake #{}: {} (pid {}, cpu {:?}) waiting on {:?} unblocked by {:?}, status {:?}, \
+                             had_deadline {}, wake {:?}",
+                            n,
+                            context.name,
+                            context.pid,
+                            context.cpu_id,
+                            reason,
+                            context.last_unblock,
+                            context.status,
+                            had_deadline,
+                            context.wake
+                        );
                     }
                 }
             } else {
