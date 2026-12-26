@@ -162,6 +162,8 @@ pub(crate) fn kmain(bootstrap: Bootstrap, kmain_kstack: Kstack) -> ! {
     // EMPTY_CR3 and the BSP idle context must exist before secondary CPUs are
     // released into their own context initialization.
     BSP_READY.store(true, Ordering::Release);
+    // Once per boot, so a boot log always names the kernel that ran (OxAIde-OS/kernel#21; same ID as /scheme/sys/build_id).
+    info!("KBUILDID={}", env!("KERNEL_BUILD_ID"));
     #[cfg(feature = "frame_audit")]
     rmm::PTE_HOOK.store(crate::memory::pte_write_hook as usize, Ordering::Relaxed);
 
