@@ -104,6 +104,9 @@ bringup_deadline = []
 # Jetson bring-up: print diagnostics, hold 90 s, reset (temporary).
 bringup_halt = []
 
+# Tegra194 (Carmel): /scheme/sys/cpufreq, READ ONLY view of the per-core NDIV request and the feedback counters (kernel#22). Off by default.
+tegra194_ndiv_ro = []
+
 # Activates some limited code-overwriting optimizations, based on CPU features.
 self_modifying = []
 

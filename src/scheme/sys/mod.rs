@@ -38,6 +38,8 @@ mod irqtrace;
 #[cfg(feature = "sched_trace")]
 mod schedtrace;
 mod cpu;
+#[cfg(all(target_arch = "aarch64", feature = "tegra194_ndiv_ro"))]
+mod cpufreq;
 mod exe;
 mod fdstat;
 mod iostat;
@@ -96,6 +98,8 @@ const FILES: &[(&str, Kind)] = &[
     #[cfg(feature = "sched_trace")]
     ("schedtrace", Rd(schedtrace::resource)),
     ("cpu", Rd(cpu::resource)),
+    #[cfg(all(target_arch = "aarch64", feature = "tegra194_ndiv_ro"))]
+    ("cpufreq", Rd(cpufreq::resource)),
     #[cfg(feature = "sys_fdstat")]
     ("fdstat", Rd(fdstat::resource)),
     ("exe", Rd(exe::resource)),
