@@ -100,6 +100,8 @@ const FILES: &[(&str, Kind)] = &[
     ("cpu", Rd(cpu::resource)),
     #[cfg(all(target_arch = "aarch64", feature = "tegra194_ndiv_ro"))]
     ("cpufreq", Rd(cpufreq::resource)),
+    #[cfg(all(target_arch = "aarch64", feature = "tegra194_ndiv_write"))]
+    ("cpufreq_set", Wr(cpufreq::control)),
     #[cfg(feature = "sys_fdstat")]
     ("fdstat", Rd(fdstat::resource)),
     ("exe", Rd(exe::resource)),

@@ -106,6 +106,8 @@ bringup_halt = []
 
 # Tegra194 (Carmel): /scheme/sys/cpufreq, READ ONLY view of the per-core NDIV request and the feedback counters (kernel#22). Off by default.
 tegra194_ndiv_ro = []
+# kernel#22: write path /scheme/sys/cpufreq_set (root, lower only, see src/scheme/sys/cpufreq.rs). Off by default.
+tegra194_ndiv_write = ["tegra194_ndiv_ro"]
 
 # Activates some limited code-overwriting optimizations, based on CPU features.
 self_modifying = []

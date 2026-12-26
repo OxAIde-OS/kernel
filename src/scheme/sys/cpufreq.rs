@@ -10,7 +10,8 @@
 //! * MIDR must say NVIDIA Carmel and CurrentEL must be EL1, otherwise nothing is accessed (EPERM);
 //! * nothing happens at boot: the first access is one read of this node, on the CPU the reader runs
 //!   on, and the line "about to read" is logged right before the `mrs`;
-//! * this build has no write path at all.
+//! * the write path (`/scheme/sys/cpufreq_set`, root only) exists only with the further cargo feature
+//!   `tegra194_ndiv_write`; see `control` below for its limits.
 //!
 //! The reader pins itself to the CPU it wants to look at; the reply names the CPU it ran on.
 
@@ -129,4 +130,124 @@ pub fn resource(_token: &mut CleanLockToken) -> Result<Vec<u8>> {
         req & 0x1ff
     )
     .into_bytes())
+}
+
+// ---- write path (feature tegra194_ndiv_write, off by default) ----
+//
+// Writes (root only, `echo ... > /scheme/sys/cpufreq_set`):
+//   limits <min> <max>      set the permitted NDIV range (from MRQ_CPU_NDIV_LIMITS); only ever narrows
+//   cpu <logical> ndiv <n>  request NDIV <n> on logical CPU <logical>; the writer must be running on it
+//
+// Limits enforced here, in the kernel: 9 <= ndiv <= 149 always; inside the narrowed range; never above
+// the CPU's own value at its first access (the firmware's request, `INIT`), so this can only lower
+// below the firmware's rate or restore it; at most one accepted write per CPU per 50 ms; refused when
+// the register holds any bit above bit 8 (fields not understood); refused until the read node has been
+// read once on this boot (the first, logged access is always a read). Every write is logged.
+
+#[cfg(feature = "tegra194_ndiv_write")]
+pub use write::control;
+
+#[cfg(feature = "tegra194_ndiv_write")]
+mod write {
+    use super::*;
+    use crate::syscall::error::{EAGAIN, EINVAL};
+
+    const ABS_MIN: u64 = 9;
+    const ABS_MAX: u64 = 149;
+    const MIN_INTERVAL_MS: u64 = 50;
+
+    static LIM_MIN: AtomicU64 = AtomicU64::new(ABS_MIN);
+    static LIM_MAX: AtomicU64 = AtomicU64::new(ABS_MAX);
+    static LAST: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
+
+    fn reject(code: i32, why: &str) -> Result<usize> {
+        warn!("cpufreq: write refused: {why}");
+        Err(Error::new(code))
+    }
+
+    pub fn control(arg: &[u8], _token: &mut CleanLockToken) -> Result<usize> {
+        let Ok(text) = core::str::from_utf8(arg) else { return reject(EINVAL, "not text") };
+        let words: Vec<&str> = text.split_whitespace().collect();
+        let num = |w: &str| w.parse::<u64>().ok();
+        match words.as_slice() {
+            ["limits", a, b] => {
+                let (Some(a), Some(b)) = (num(a), num(b)) else { return reject(EINVAL, "limits: not numbers") };
+                let (cur_min, cur_max) = (LIM_MIN.load(Ordering::Acquire), LIM_MAX.load(Ordering::Acquire));
+                if a > b || a < cur_min || b > cur_max || a < ABS_MIN || b > ABS_MAX {
+                    return reject(EINVAL, &format!("limits {a}..{b} not inside the current {cur_min}..{cur_max}"));
+                }
+                LIM_MIN.store(a, Ordering::Release);
+                LIM_MAX.store(b, Ordering::Release);
+                warn!("cpufreq: ndiv limits now {a}..{b}");
+                Ok(arg.len())
+            }
+            ["cpu", c, "ndiv", n] => {
+                let (Some(want_cpu), Some(n)) = (num(c), num(n)) else { return reject(EINVAL, "cpu/ndiv: not numbers") };
+                let want_cpu = want_cpu as usize;
+                if n < ABS_MIN || n > ABS_MAX {
+                    return reject(EINVAL, &format!("ndiv {n} outside {ABS_MIN}..{ABS_MAX}"));
+                }
+                let m = midr();
+                let el: u64;
+                unsafe { asm!("mrs {}, CurrentEL", out(reg) el, options(nomem, nostack)) };
+                if (m >> 24) != 0x4e || ((m >> 4) & 0xfff) != 0x004 || ((el >> 2) & 3) != 1 {
+                    return reject(EPERM, "not Carmel at EL1");
+                }
+                if !FIRST_DONE.load(Ordering::Acquire) {
+                    return reject(EPERM, "read /scheme/sys/cpufreq once first");
+                }
+                let (lo, hi) = (LIM_MIN.load(Ordering::Acquire), LIM_MAX.load(Ordering::Acquire));
+                if n < lo || n > hi {
+                    return reject(EINVAL, &format!("ndiv {n} outside the range {lo}..{hi}"));
+                }
+                let daif: u64;
+                unsafe {
+                    asm!("mrs {}, daif", out(reg) daif, options(nomem, nostack));
+                    asm!("msr daifset, #2", options(nomem, nostack));
+                }
+                let cpu = crate::cpu_id().get() as usize;
+                let restore = || unsafe { asm!("msr daif, {}", in(reg) daif, options(nomem, nostack)) };
+                if cpu != want_cpu || cpu >= MAX_CPUS {
+                    restore();
+                    return reject(EAGAIN, &format!("running on cpu {cpu}, asked for cpu {want_cpu}"));
+                }
+                let (now, freq): (u64, u64);
+                unsafe {
+                    asm!("mrs {}, cntvct_el0", out(reg) now, options(nomem, nostack));
+                    asm!("mrs {}, cntfrq_el0", out(reg) freq, options(nomem, nostack));
+                }
+                let last = LAST[cpu].load(Ordering::Acquire);
+                if last != 0 && now.wrapping_sub(last) < freq / 1000 * MIN_INTERVAL_MS {
+                    restore();
+                    return reject(EAGAIN, &format!("cpu {cpu}: less than {MIN_INTERVAL_MS} ms since the last write"));
+                }
+                let old: u64;
+                unsafe { asm!("mrs {}, s3_0_c15_c0_4", out(reg) old, options(nomem, nostack)) };
+                // First access of this CPU through this path: remember the firmware's value.
+                let init = match INIT[cpu].compare_exchange(UNSET, old, Ordering::AcqRel, Ordering::Acquire) {
+                    Ok(_) => old,
+                    Err(v) => v,
+                };
+                if (old | init) & !0x1ff != 0 {
+                    restore();
+                    return reject(EPERM, &format!("cpu {cpu}: request register {old:#x} / init {init:#x} has bits above bit 8"));
+                }
+                if n > init & 0x1ff {
+                    restore();
+                    return reject(EINVAL, &format!("cpu {cpu}: ndiv {n} is above the firmware's {}", init & 0x1ff));
+                }
+                let back: u64;
+                unsafe {
+                    asm!("msr s3_0_c15_c0_4, {}", in(reg) n, options(nomem, nostack));
+                    asm!("isb", options(nomem, nostack));
+                    asm!("mrs {}, s3_0_c15_c0_4", out(reg) back, options(nomem, nostack));
+                }
+                LAST[cpu].store(now, Ordering::Release);
+                restore();
+                warn!("cpufreq: cpu {cpu}: request ndiv {} -> {n} (read back {back:#x}, firmware value {})", old & 0x1ff, init & 0x1ff);
+                Ok(arg.len())
+            }
+            _ => reject(EINVAL, "syntax: 'limits <min> <max>' or 'cpu <n> ndiv <n>'"),
+        }
+    }
 }
