@@ -166,6 +166,8 @@ pub(crate) fn kmain(bootstrap: Bootstrap, kmain_kstack: Kstack) -> ! {
     BSP_READY.store(true, Ordering::Release);
     #[cfg(target_arch = "aarch64")]
     crate::devices::uart_tegra_tcu::early_puts("M1 ctx init\r\n");
+    // Once per boot, so a boot log always names the kernel that ran (OxAIde-OS/kernel#21; same ID as /scheme/sys/build_id).
+    info!("KBUILDID={}", env!("KERNEL_BUILD_ID"));
     #[cfg(feature = "frame_audit")]
     rmm::PTE_HOOK.store(crate::memory::pte_write_hook as usize, Ordering::Relaxed);
 
