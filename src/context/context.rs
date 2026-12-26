@@ -103,6 +103,13 @@ pub struct Context {
     pub status_reason: &'static str,
     /// DEBUG(spurious-eintr): who last made this context runnable.
     pub last_unblock: Option<&'static core::panic::Location<'static>>,
+    /// While `scheme::proc::try_stop_context` has replaced `status` by a stop marker: the status to restore.
+    /// A wake-up that arrives in that window turns a saved `Blocked` into `Runnable` (otherwise it would be lost).
+    pub stopped_prev: Option<Status>,
+    /// The next wake-up of a wait that is still on its wait list is intended (ContextVerb::Interrupt, or the restore
+    /// after try_stop_context of a context that was Runnable): `WaitCondition::wait_inner` does not count it as spurious.
+    /// Cleared when the context blocks and by the wait that consumes it.
+    pub intended_wake: bool,
     /// Whether the context is running, i.e. some hw-thread is using its stack, registers, address
     /// space, etc.
     ///
@@ -229,6 +236,8 @@ impl Context {
             },
             status_reason: "",
             last_unblock: None,
+            stopped_prev: None,
+            intended_wake: false,
             running: false,
             currently_scheduled: false,
             cpu_id: None,
@@ -280,6 +289,10 @@ impl Context {
         if self.status.is_runnable() {
             self.status = Status::Blocked;
             self.status_reason = reason;
+            // DEBUG(spurious-eintr): forget the previous unblock, so a later wake-up that does not go through
+            // unblock_no_ipi (signal, timeout, scheduler) shows as None instead of a stale location.
+            self.last_unblock = None;
+            self.intended_wake = false;
             true
         } else {
             false
@@ -304,6 +317,13 @@ impl Context {
             self.last_unblock = Some(core::panic::Location::caller());
             self.status_reason = "";
 
+            true
+        } else if let Some(prev) = self.stopped_prev.as_mut()
+            && prev.is_soft_blocked()
+        {
+            // The context is stopped by try_stop_context, which will put `prev` back: record the wake-up there.
+            *prev = Status::Runnable;
+            self.last_unblock = Some(core::panic::Location::caller());
             true
         } else {
             false
