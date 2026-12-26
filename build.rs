@@ -94,6 +94,17 @@ fn build_id() -> String {
 fn main() {
     // a path that never exists: the script runs on every build, so every build gets a fresh ID
     println!("cargo::rerun-if-changed=build-id.always-rerun");
+    // Also rerun when the sources or the git state change, and on a build nonce: the ID must change whenever the
+    // binary is rebuilt, even where the always-rerun path above is not enough (a branch switch left a stale ID).
+    println!("cargo::rerun-if-changed=src");
+    if let Ok(o) = Command::new("git").args(["rev-parse", "--git-dir"]).output() {
+        if o.status.success() {
+            let d = String::from_utf8_lossy(&o.stdout).trim().to_string();
+            println!("cargo::rerun-if-changed={d}/HEAD");
+            println!("cargo::rerun-if-changed={d}/index");
+        }
+    }
+    println!("cargo::rerun-if-env-changed=KERNEL_BUILD_NONCE");
     println!("cargo::rustc-env=KERNEL_BUILD_ID={}", build_id());
     println!("cargo::rustc-env=TARGET={}", env::var("TARGET").unwrap());
     println!("cargo::rustc-check-cfg=cfg(dtb)");
