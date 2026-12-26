@@ -154,7 +154,9 @@ impl WaitCondition {
                 // The scheduler clears `wake` when the deadline of a timed wait (poll, event queue read with a
                 // timeout) passes: that is the normal timeout wake-up, not a spurious one.
                 let timed_out = had_deadline && context.wake.is_none();
-                if !signalled && !timed_out {
+                // ContextVerb::Interrupt and the restore after try_stop_context wake the context on purpose.
+                let intended = context.intended_wake;
+                if !signalled && !timed_out && !intended {
                     let n = SPURIOUS_WAKES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
                     if n < 32 || n % 256 == 0 {
                     warn!(
@@ -165,6 +167,10 @@ impl WaitCondition {
                         context.status
                     );
                     }
+                }
+                drop(context);
+                if intended {
+                    current_context_ref.write(token.token()).intended_wake = false;
                 }
             } else {
                 drop(contexts);
