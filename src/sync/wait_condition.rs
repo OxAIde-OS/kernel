@@ -13,6 +13,9 @@ use crate::{
 /// Wakes seen by a waiter still on its wait list without a pending signal (#36).
 pub static SPURIOUS_WAKES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
+/// Of those, wakes that did not go through `unblock_no_ipi` (`last_unblock` is None).
+pub static SPURIOUS_WAKES_NONE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
 #[derive(Debug)]
 pub struct WaitCondition {
     contexts: Mutex<L3, Vec<Weak<ContextLock>>>,
@@ -154,17 +157,32 @@ impl WaitCondition {
                 // The scheduler clears `wake` when the deadline of a timed wait (poll, event queue read with a
                 // timeout) passes: that is the normal timeout wake-up, not a spurious one.
                 let timed_out = had_deadline && context.wake.is_none();
-                if !signalled && !timed_out {
+                // ContextVerb::Interrupt and the restore after try_stop_context wake the context on purpose.
+                let intended = context.intended_wake;
+                if !signalled && !timed_out && !intended {
                     let n = SPURIOUS_WAKES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-                    if n < 32 || n % 256 == 0 {
-                    warn!(
-                        "spurious wake: {} waiting on {:?} unblocked by {:?}, status {:?}",
-                        context.name,
-                        reason,
-                        context.last_unblock,
-                        context.status
-                    );
+                    if context.last_unblock.is_none() {
+                        SPURIOUS_WAKES_NONE.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
                     }
+                    if n < 32 || n % 256 == 0 {
+                        warn!(
+                            "spurious wake #{}: {} (pid {}, cpu {:?}) waiting on {:?} unblocked by {:?}, status {:?}, \
+                             had_deadline {}, wake {:?}",
+                            n,
+                            context.name,
+                            context.pid,
+                            context.cpu_id,
+                            reason,
+                            context.last_unblock,
+                            context.status,
+                            had_deadline,
+                            context.wake
+                        );
+                    }
+                }
+                drop(context);
+                if intended {
+                    current_context_ref.write(token.token()).intended_wake = false;
                 }
             } else {
                 drop(contexts);

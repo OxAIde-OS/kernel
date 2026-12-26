@@ -62,18 +62,18 @@ fn try_stop_context<T>(
         return callback(context, token);
     }
     // Stop process
-    let (prev_status, mut running) = {
+    let (prev_status, outer_stopped_prev, mut running) = {
         let mut context = context_ref.write(token.token());
 
-        (
-            core::mem::replace(
-                &mut context.status,
-                context::Status::HardBlocked {
-                    reason: HardBlockedReason::NotYetStarted,
-                },
-            ),
-            context.running,
-        )
+        let prev = core::mem::replace(
+            &mut context.status,
+            context::Status::HardBlocked {
+                reason: HardBlockedReason::NotYetStarted,
+            },
+        );
+        // Let a wake-up that arrives while stopped be recorded (see Context::unblock_no_ipi).
+        let outer = core::mem::replace(&mut context.stopped_prev, Some(prev.clone()));
+        (prev, outer, context.running)
     };
 
     // Wait until stopped
@@ -92,7 +92,15 @@ fn try_stop_context<T>(
     let (context, l4_token) = guard.token_split();
     let ret = callback(context, l4_token);
 
-    context.status = prev_status;
+    // A wake-up recorded while stopped has turned the saved Blocked into Runnable.
+    let was_runnable = prev_status.is_runnable();
+    context.status = context.stopped_prev.take().unwrap_or(prev_status);
+    if was_runnable {
+        // The target may have gone to sleep in WaitCondition::wait_inner while stopped (its block() refused the
+        // stop marker): this restore wakes it, which is not a spurious wake-up.
+        context.intended_wake = true;
+    }
+    context.stopped_prev = outer_stopped_prev;
 
     let cpu_id = context.cpu_id;
 
@@ -1390,6 +1398,8 @@ impl ContextHandle {
                         Ok(size_of::<usize>())
                     }
                     ContextVerb::Interrupt => {
+                        // The wake-up is the point of this verb (the blocked call returns EINTR).
+                        context.write(token.token()).intended_wake = true;
                         unblock_context(&context, &mut token.token().downgrade());
                         Ok(size_of::<usize>())
                     }
