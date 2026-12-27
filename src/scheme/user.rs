@@ -43,7 +43,11 @@ use super::{CallerCtx, FileHandle, KernelScheme, OpenResult};
 struct States {
     sqes: VecDeque<Sqe>,
     states: Slab<State>,
-    is_waiting: bool,
+    /// Contexts blocked in `read`. Upstream tracks a bare `is_waiting` flag and wakes the scheme's creator
+    /// context, which is only right if the creator is also the reader. xhcid (and others) create the
+    /// socket in one thread and read it in another: that reader was never woken, so no request reached
+    /// the driver (SP3: xhcid 0 transfers/0 interrupts, OxAIde-OS/kernel#25). Wake the actual waiters.
+    waiters: Vec<Weak<ContextLock>>,
 }
 
 pub struct UserInner {
@@ -280,7 +284,7 @@ impl UserInner {
             states: Mutex::new(States {
                 sqes: VecDeque::with_capacity(32),
                 states: Slab::with_capacity(32),
-                is_waiting: false,
+                waiters: Vec::new(),
             }),
             dead: core::sync::atomic::AtomicBool::new(false),
         }
@@ -369,11 +373,17 @@ impl UserInner {
         )
     }
 
+    fn wake_waiters(states: &mut States, token: &mut LockToken<'_, L3>) {
+        for waiter in core::mem::take(&mut states.waiters) {
+            if let Some(waiter) = waiter.upgrade() {
+                unblock_context(&waiter, token);
+            }
+        }
+    }
+
     fn send_sqe(&self, states: &mut States, sqe: Sqe, token: &mut LockToken<'_, L3>) -> Result<()> {
         states.sqes.push_back(sqe);
-        if core::mem::replace(&mut states.is_waiting, false) {
-            unblock_context(&self.context.upgrade().ok_or(Error::new(ESRCH))?, token);
-        }
+        Self::wake_waiters(states, token);
         Ok(())
     }
 
@@ -518,12 +528,7 @@ impl UserInner {
                                 tag: sqe.tag,
                                 ..Default::default()
                             });
-                            if core::mem::replace(&mut states.is_waiting, false) {
-                                unblock_context(
-                                    &self.context.upgrade().ok_or(Error::new(ESRCH))?,
-                                    &mut token.downgrade(),
-                                );
-                            }
+                            Self::wake_waiters(&mut *states, &mut token.downgrade());
                             event::trigger_locked(
                                 self.root_id,
                                 self.scheme_id.get(),
@@ -946,7 +951,9 @@ impl UserInner {
                     return Err(Error::new(EINTR));
                 }
 
-                states.is_waiting = true;
+                if !states.waiters.iter().any(|w| w.ptr_eq(&Arc::downgrade(&context_lock))) {
+                    states.waiters.push(Arc::downgrade(&context_lock));
+                }
 
                 context.block("UserInner::read");
             }
