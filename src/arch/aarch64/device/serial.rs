@@ -51,7 +51,7 @@ pub unsafe fn init(fdt: &Fdt<'_>) {
             error!("diagnostic serial port not found in devicetree");
             return;
         };
-        let Some(irq) = get_interrupt(&node, 0) else {
+        let Some(irq) = get_interrupt(fdt, &node, 0) else {
             error!("diagnostic serial port interrupt not found: polling RX from the timer tick");
             if let crate::devices::serial::SerialKind::Pl011(p) = &*COM1.lock() {
                 POLL_BASE.store(p.base_address(), core::sync::atomic::Ordering::Relaxed);

@@ -159,6 +159,26 @@ pub fn contexts_mut(token: LockToken<'_, L1>) -> RwLockWriteGuard<'_, L2, BTreeS
     CONTEXTS.write(token)
 }
 
+/// True if this context was force-killed (`ContextVerb::ForceKill` on another CPU) before it got to block.
+/// `being_sigkilled` is only copied to the per-CPU flag when a context is switched in, so a thread that was
+/// running (not blocked) when the kill came would otherwise go to sleep in its next blocking call and never be
+/// woken again (SP3 i25: the last thread of cosmic-comp stuck in EventQueue::read after logout). Arms the
+/// exit-at-syscall-return flag; the caller must return EINTR instead of blocking.
+pub fn sigkill_pending(ctx: &Context) -> bool {
+    if !ctx.being_sigkilled {
+        return false;
+    }
+    crate::percpu::PercpuBlock::current()
+        .switch_internals
+        .being_sigkilled
+        .set(true);
+    static SEEN: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+    if SEEN.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 32 {
+        warn!("KILLRACE: pid {} '{}' was force-killed before it blocked; not blocking", ctx.pid, ctx.name);
+    }
+    true
+}
+
 #[track_caller]
 pub fn unblock_context(context_lock: &Arc<ContextLock>, token: &mut LockToken<'_, L3>) -> bool {
     let cpu_id = {
@@ -169,7 +189,9 @@ pub fn unblock_context(context_lock: &Arc<ContextLock>, token: &mut LockToken<'_
             let guard_runnable = guard.status.is_runnable();
             let guard_cpu_id = guard.cpu_id;
             if guard_runnable {
-                // already set to runnable externally
+                // Already set to runnable externally (e.g. by try_stop_context or a timer): it may not
+                // be queued yet, so it must still be woken. Upstream dropped this branch; without it
+                // such wake-ups are lost (OxAIde-OS/kernel#20, #36: xhcid got no interrupts).
                 drop(guard);
                 wakeup_context(context_lock, guard_cpu_id, token);
             }

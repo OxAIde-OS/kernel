@@ -7,7 +7,7 @@ use crate::dtb::irqchip::IrqCell;
 use crate::startup::memory::{register_memory_region, BootloaderMemoryKind};
 use core::slice;
 #[cfg(dtb)]
-use fdt::properties::interrupts::Interrupts;
+use fdt::properties::interrupts::ExtendedInterrupts;
 use fdt::{
     properties::{
         cells::{AddressCells, CellSizes, SizeCells},
@@ -626,106 +626,65 @@ pub fn get_mmio_address(
 
 #[cfg_attr(not(dtb), expect(dead_code))]
 pub fn interrupt_parent<'a>(fdt: &Fdt<'a>, node: FdtNode<'a>) -> Option<FdtNode<'a>> {
-    // FIXME traverse device tree up
-    node.property::<InterruptParent>()
-        .or_else(|| {
-            fdt.find_node("/soc")
-                .and_then(|soc| soc.property::<InterruptParent>())
-        })
-        .or_else(|| {
-            fdt.find_node("/")
-                .and_then(|node| node.property::<InterruptParent>())
-        })
-        .map(|parent| (*parent).clone())
+    resolved_interrupt_parent(fdt, node)
 }
 
-#[cfg(dtb)]
-fn raw_u32(node: &FdtNode, name: &str) -> Option<u32> {
-    let bytes: [u8; 4] = node.raw_property(name)?.value.try_into().ok()?;
-    Some(u32::from_be_bytes(bytes))
-}
-
-#[cfg(dtb)]
-fn find_interrupt_parent_rec(
-    fdt: &Fdt,
-    cur: &FdtNode,
-    target: &FdtNode,
-    inherited: Option<(PHandle, usize)>,
-) -> Option<(PHandle, usize)> {
-    let own_parent = raw_u32(cur, "interrupt-parent").and_then(|phandle| {
-        let parent = fdt.root().resolve_phandle(PHandle::new(phandle))?;
-        let cells = raw_u32(&parent, "#interrupt-cells")? as usize;
-        Some((PHandle::new(phandle), cells))
-    });
-    if cur.id() == target.id() {
-        return own_parent.or(inherited);
-    }
-
-    // Per the DT spec, children inherit this node itself if it is an
-    // interrupt controller (even when it also names its own `interrupt-parent`),
-    // else this node's explicit `interrupt-parent`, else what came from above.
-    let child_inherited = if cur.raw_property("interrupt-controller").is_some() {
-        raw_u32(cur, "phandle")
-            .zip(raw_u32(cur, "#interrupt-cells"))
-            .map(|(phandle, cells)| (PHandle::new(phandle), cells as usize))
-    } else {
-        own_parent.or(inherited)
-    };
-
-    for child in cur.children() {
-        if let Some(found) = find_interrupt_parent_rec(fdt, &child, target, child_inherited) {
-            return Some(found);
+// The FDT crate resolves one parent hop and drops the parent's ancestry.
+// Reacquire each node from the tree before continuing through bus ancestors.
+fn resolved_interrupt_parent<'a>(fdt: &Fdt<'a>, node: FdtNode<'_>) -> Option<FdtNode<'a>> {
+    let mut id = node.id();
+    for _ in 0..64 {
+        let root = fdt.find_node("/")?;
+        let node = if id == root.id() {
+            root
+        } else {
+            fdt.all_nodes().find(|(_, node)| node.id() == id)?.1
+        };
+        let parent = *node.property::<InterruptParent>()?;
+        if parent.property::<InterruptCells>().is_some() {
+            return Some(parent);
         }
+        id = parent.id();
     }
     None
 }
 
-/// A node's interrupt parent (phandle and `#interrupt-cells`), found the way
-/// the devicetree spec says: the node's own `interrupt-parent`, else the
-/// nearest ancestor that is an interrupt controller or names an
-/// `interrupt-parent`. (The fdt crate's `Node::parent()` only keeps one
-/// parent level, so nodes nested deeper than one level below `/` such as
-/// `/soc/serial@...` lose inherited root `interrupt-parent`.)
 #[cfg(dtb)]
-pub(crate) fn interrupt_parent_info(node: &FdtNode) -> Option<(PHandle, usize)> {
-    let fdt = global_dtb()?.ok()?;
-    let root = fdt.find_node("/")?;
-    find_interrupt_parent_rec(&fdt, &root, node, None)
+fn legacy_interrupts(
+    fdt: &Fdt<'_>,
+    node: FdtNode<'_>,
+) -> Option<(PHandle, alloc::vec::Vec<IrqCell>)> {
+    let bytes = node.raw_property("interrupts")?.value;
+    let parent = resolved_interrupt_parent(fdt, node)?;
+    let cells = parent.property::<InterruptCells>()?.0 as usize;
+    if !(1..=3).contains(&cells) || bytes.len() % (cells * 4) != 0 {
+        return None;
+    }
+    let interrupts = bytes
+        .chunks_exact(cells * 4)
+        .map(|chunk| {
+            let mut values = chunk
+                .chunks_exact(4)
+                .map(|cell| u32::from_be_bytes(cell.try_into().unwrap()));
+            let a = values.next().unwrap();
+            match cells {
+                1 => IrqCell::L1(a),
+                2 => IrqCell::L2(a, values.next().unwrap()),
+                _ => IrqCell::L3(a, values.next().unwrap(), values.next().unwrap()),
+            }
+        })
+        .collect();
+    Some((parent.property::<PHandle>()?, interrupts))
 }
 
-/// The `idx`th entry of a node's plain `interrupts` property, decoded with
-/// its correctly resolved interrupt parent's `#interrupt-cells`.
 #[cfg(dtb)]
-pub(crate) fn legacy_interrupt(node: &FdtNode, cells: usize, idx: usize) -> Option<IrqCell> {
-    let prop = node.raw_property("interrupts")?;
-    let width = cells.checked_mul(4)?;
-    let spec = prop.value.get(idx.checked_mul(width)?..)?.get(..width)?;
-    let cell = |i: usize| u32::from_be_bytes(spec[i * 4..i * 4 + 4].try_into().unwrap());
-    match cells {
-        1 => Some(IrqCell::L1(cell(0))),
-        2 => Some(IrqCell::L2(cell(0), cell(1))),
-        3 => Some(IrqCell::L3(cell(0), cell(1), cell(2))),
-        _ => None,
-    }
-}
-
-#[cfg(dtb)]
-pub fn get_interrupt(node: &FdtNode, idx: usize) -> Option<IrqCell> {
-    // Plain `interrupts`: decode it here with a correctly resolved parent.
-    if node.raw_property("interrupts").is_some() {
-        let (_, cells) = interrupt_parent_info(node)?;
-        return legacy_interrupt(node, cells, idx);
-    }
-    let interrupts = node.property::<Interrupts>()?;
-    match interrupts {
-        Interrupts::Legacy(interrupts) => interrupts
-            .iter()
-            .nth(idx)
-            .and_then(IrqCell::from_interrupt_specifier),
-        Interrupts::Extended(interrupts) => interrupts.iter().nth(idx).and_then(|interrupt| {
+pub fn get_interrupt(fdt: &Fdt, node: &FdtNode, idx: usize) -> Option<IrqCell> {
+    if let Some(interrupts) = node.property::<ExtendedInterrupts>() {
+        return interrupts.iter().nth(idx).and_then(|interrupt| {
             IrqCell::from_interrupt_specifier(interrupt.interrupt_specifier())
-        }),
+        });
     }
+    legacy_interrupts(fdt, *node)?.1.get(idx).copied()
 }
 
 pub fn diag_uart_node<'a>(dtb: &Fdt<'a>) -> Option<FdtNode<'a>> {
@@ -797,6 +756,34 @@ mod tests {
     static MMIO_DTB: &AlignedDtb<1190> = &AlignedDtb(*include_bytes!("testdata/mmio.dtb"));
     static INVALID_RESERVED_MEMORY_DTB: &AlignedDtb<302> =
         &AlignedDtb(*include_bytes!("testdata/invalid-reserved-memory.dtb"));
+
+    #[cfg(dtb)]
+    #[test]
+    fn inherits_interrupt_domain_through_nested_buses() {
+        let data = AlignedDtb::<468>(*include_bytes!("testdata/interrupt-inheritance.dtb"));
+        let fdt = data.fdt();
+        let uart = fdt.find_node("/soc/bus/uart").unwrap();
+        assert!(matches!(
+            super::get_interrupt(&fdt, &uart, 0),
+            Some(super::IrqCell::L3(0, 121, 4))
+        ));
+        assert!(super::get_interrupt(&fdt, &uart, 1).is_none());
+        assert_eq!(
+            super::interrupt_parent(&fdt, uart)
+                .unwrap()
+                .property::<fdt::properties::PHandle>(),
+            fdt.find_node("/interrupt-controller")
+                .unwrap()
+                .property::<fdt::properties::PHandle>()
+        );
+        let extended = fdt.find_node("/soc/bus/extended").unwrap();
+        assert!(matches!(
+            super::get_interrupt(&fdt, &extended, 0),
+            Some(super::IrqCell::L3(0, 122, 4))
+        ));
+        let malformed = fdt.find_node("/soc/bus/malformed").unwrap();
+        assert!(super::get_interrupt(&fdt, &malformed, 0).is_none());
+    }
 
     fn translated(path: &str) -> Option<usize> {
         let fdt = MMIO_DTB.fdt();

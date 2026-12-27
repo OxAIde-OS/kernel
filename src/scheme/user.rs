@@ -1,4 +1,5 @@
 use alloc::{
+    collections::VecDeque,
     sync::{Arc, Weak},
     vec::Vec,
 };
@@ -28,7 +29,7 @@ use crate::{
     event,
     memory::{Frame, Page, VirtualAddress, PAGE_SIZE},
     scheme::SchemeId,
-    sync::{CleanLockToken, LockToken, Mutex, RwLock, WaitQueue, L1},
+    sync::{CleanLockToken, LockToken, Mutex, RwLock, WaitQueue, L1, L3},
     syscall::{
         data::{Map, StdFsCallMeta},
         error::*,
@@ -39,14 +40,21 @@ use crate::{
 
 use super::{CallerCtx, FileHandle, KernelScheme, OpenResult};
 
+struct States {
+    sqes: VecDeque<Sqe>,
+    states: Slab<State>,
+    /// Contexts blocked in `read`. Upstream tracks a bare `is_waiting` flag and wakes the scheme's creator
+    /// context, which is only right if the creator is also the reader. xhcid (and others) create the
+    /// socket in one thread and read it in another: that reader was never woken, so no request reached
+    /// the driver (SP3: xhcid 0 transfers/0 interrupts, OxAIde-OS/kernel#25). Wake the actual waiters.
+    waiters: Vec<Weak<ContextLock>>,
+}
+
 pub struct UserInner {
     root_id: SchemeId,
     pub scheme_id: SchemeId,
     context: Weak<ContextLock>,
-    todo: WaitQueue<Sqe>,
-
-    // TODO: custom packed radix tree data structure
-    states: Mutex<L1, Slab<State>>,
+    states: Mutex<L1, States>,
 
     /// wake_diag: [requests queued, responses posted, last response tag, last response changed the caller's status,
     /// last response time]
@@ -194,14 +202,14 @@ pub fn register_debug(inner: &Arc<UserInner>) {
 pub fn debug_dump(token: &mut CleanLockToken) {
     let list: Vec<Arc<UserInner>> = DEBUG_INNERS.lock().iter().filter_map(|w| w.upgrade()).collect();
     for u in list {
-        let todo = u.todo.debug_len(token);
+        let todo: Option<usize> = u.states.try_lock(token.token()).map(|g| g.sqes.len());
         let Some(states) = u.states.try_lock(token.token()) else {
             println!("  scheme {} states locked, todo {:?}", u.scheme_id.get(), todo);
             continue;
         };
         let (mut waiting, mut responded, mut canceling) = (0, 0, 0);
         let mut who: Vec<(usize, bool, Weak<ContextLock>)> = Vec::new();
-        for (tag, s) in states.iter() {
+        for (tag, s) in states.states.iter() {
             match s {
                 State::Waiting { canceling: c, context, .. } => {
                     waiting += 1;
@@ -250,10 +258,11 @@ impl UserInner {
             root_id,
             scheme_id,
             context,
-            todo: WaitQueue::new(),
-            states: Mutex::new(Slab::with_capacity(32)),
-            #[cfg(feature = "wake_diag")]
-            diag: [const { core::sync::atomic::AtomicU64::new(0) }; 5],
+            states: Mutex::new(States {
+                sqes: VecDeque::with_capacity(32),
+                states: Slab::with_capacity(32),
+                waiters: Vec::new(),
+            }),
             dead: core::sync::atomic::AtomicBool::new(false),
         }
     }
@@ -314,6 +323,7 @@ impl UserInner {
         {
             let mut states_lock = self.states.lock(token.token());
             let (states, mut lock_token) = states_lock.token_split();
+            let states = &mut states.states;
             let waiting: Vec<usize> = states
                 .iter()
                 .filter(|(_, state)| matches!(state, State::Waiting { .. }))
@@ -354,16 +364,6 @@ impl UserInner {
         }
     }
 
-    fn next_id(&self, token: &mut CleanLockToken) -> Result<u32> {
-        let idx = {
-            let mut states = self.states.lock(token.token());
-            states.insert(State::Placeholder)
-        };
-
-        // TODO: implement blocking?
-        u32::try_from(idx).map_err(|_| Error::new(EAGAIN))
-    }
-
     fn call(
         &self,
         ctx: CallerCtx,
@@ -379,7 +379,7 @@ impl UserInner {
             Sqe {
                 opcode: opcode as u8,
                 sqe_flags: SqeFlags::empty(),
-                tag: self.next_id(token)?,
+                tag: 0, // will be assigned
                 caller: ctx.pid as u64,
                 args: {
                     let mut a = args.args();
@@ -394,55 +394,63 @@ impl UserInner {
         )
     }
 
+    fn wake_waiters(states: &mut States, token: &mut LockToken<'_, L3>) {
+        for waiter in core::mem::take(&mut states.waiters) {
+            if let Some(waiter) = waiter.upgrade() {
+                unblock_context(&waiter, token);
+            }
+        }
+    }
+
+    fn send_sqe(&self, states: &mut States, sqe: Sqe, token: &mut LockToken<'_, L3>) -> Result<()> {
+        states.sqes.push_back(sqe);
+        Self::wake_waiters(states, token);
+        Ok(())
+    }
+
     fn call_inner(
         &self,
         fds: Vec<Arc<LockedFileDescription>>,
-        sqe: Sqe,
+        mut sqe: Sqe,
         caller_responsible: &mut PageSpan,
         token: &mut CleanLockToken,
         allow_direct_switch: bool,
     ) -> Result<Response> {
-        if self.dead.load(core::sync::atomic::Ordering::SeqCst) {
-            self.states.lock(token.token()).try_remove(sqe.tag as usize);
-            return Err(Error::new(ENODEV));
-        }
         {
+            let mut states_guard = self.states.lock(token.token());
+            let (states, mut token) = states_guard.token_split();
+
+            // Checked under the states lock, which fail_pending takes after setting `dead`: either it
+            // sees this waiter, or this sees `dead`.
+            if self.dead.load(core::sync::atomic::Ordering::SeqCst) {
+                return Err(Error::new(ENODEV));
+            }
+
+            // Limit simultaneous requests to 2^32.
+            sqe.tag = u32::try_from(states.states.vacant_key()).map_err(|_| Error::new(EAGAIN))?;
+
             let current_context = context::current();
             current_context
                 .write(token.token())
                 .block("UserInner::call");
-            #[cfg(feature = "wake_diag")]
-            {
-                let id = current_context.read(token.token()).debug_id;
-                crate::context::wake_diag::blk_arg(id, 1, (self.scheme_id.get() as u64) << 32 | sqe.tag as u64);
-                self.diag[0].fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-            }
-            {
-                let mut states_lock = self.states.lock(token.token());
-                let (states, mut lock_token) = states_lock.token_split();
-                // Checked under the states lock, which fail_pending takes
-                // after setting `dead`: either it sees this waiter, or this
-                // sees `dead`.
-                if self.dead.load(core::sync::atomic::Ordering::SeqCst) {
-                    states.remove(sqe.tag as usize);
-                    unblock_context(&current_context, &mut lock_token.token().downgrade());
-                    return Err(Error::new(ENODEV));
-                }
-                states[sqe.tag as usize] = State::Waiting {
-                    context: Arc::downgrade(&current_context),
-                    fds,
-                    canceling: false,
 
-                    // This is the part that the scheme handler will deallocate when responding. It
-                    // starts as empty, so the caller can unmap it (optimal for TLB), but is populated
-                    // the caller is interrupted by SIGKILL.
-                    callee_responsible: PageSpan::empty(),
-                };
-            }
-            self.todo.send(sqe, token);
+            // guaranteed to be inserted at the index returned by vacant_key()
+            states.states.insert(State::Waiting {
+                context: Arc::downgrade(&current_context),
+                fds,
+                canceling: false,
 
-            event::trigger(self.root_id, self.scheme_id.get(), EVENT_READ, token);
+                // This is the part that the scheme handler will deallocate when responding. It
+                // starts as empty, so the caller can unmap it (optimal for TLB), but is populated
+                // if the caller is interrupted by SIGKILL.
+                callee_responsible: PageSpan::empty(),
+            });
+            self.send_sqe(&mut *states, sqe, &mut token.downgrade())?;
         }
+
+        // TODO: faster way to wakeup schemes when it can be assumed that there will be at most
+        // one listener
+        event::trigger(self.root_id, self.scheme_id.get(), EVENT_READ, token);
 
         loop {
             if allow_direct_switch && let Some(handler_context) = self.context.upgrade() {
@@ -473,7 +481,7 @@ impl UserInner {
 
                 let states = self.states.lock(token.token());
                 let (mut states, mut token) = states.into_split();
-                match states.get_mut(sqe.tag as usize) {
+                match states.states.get_mut(sqe.tag as usize) {
                     // invalid state
                     None => return Err(Error::new(EBADFD)),
                     Some(o) => match mem::replace(o, State::Placeholder) {
@@ -535,15 +543,13 @@ impl UserInner {
                             let mut preempt = PreemptGuardL1::new(&current_context, &mut token);
                             let token = preempt.token();
 
-                            self.todo.send_locked(
-                                Sqe {
-                                    opcode: Opcode::Cancel as u8,
-                                    sqe_flags: SqeFlags::ONEWAY,
-                                    tag: sqe.tag,
-                                    ..Default::default()
-                                },
-                                token.token(),
-                            );
+                            states.sqes.push_back(Sqe {
+                                opcode: Opcode::Cancel as u8,
+                                sqe_flags: SqeFlags::ONEWAY,
+                                tag: sqe.tag,
+                                ..Default::default()
+                            });
+                            Self::wake_waiters(&mut *states, &mut token.downgrade());
                             event::trigger_locked(
                                 self.root_id,
                                 self.scheme_id.get(),
@@ -574,7 +580,8 @@ impl UserInner {
                         }
 
                         State::Responded(response) => {
-                            states.remove(sqe.tag as usize);
+                            states.states.remove(sqe.tag as usize);
+                            unwoken_claim(self.scheme_id.get(), sqe.tag);
                             return Ok(response);
                         }
                     },
@@ -922,15 +929,70 @@ impl UserInner {
         // If O_NONBLOCK is used, do not block
         let nonblock = flags & O_NONBLOCK as u32 != 0;
 
-        match self
-            .todo
-            .receive_into_user(buf, !nonblock, "UserInner::read (v2)", token)
-        {
-            // If we received requests, return them to the scheme handler
-            Ok(byte_count) => Ok(byte_count),
-            // If there were no requests and O_NONBLOCK was used (EAGAIN), or some other error
-            // occurred, return that.
-            Err(error) => Err(error),
+        loop {
+            {
+                let mut states = self.states.lock(token.token());
+                let (states, mut inner_token) = states.token_split();
+
+                // Not a waiter any more (woken by a signal or an SQE): a stale entry would later
+                // unblock this context while it sleeps on something else.
+                {
+                    let me = Arc::downgrade(&context::current());
+                    states.waiters.retain(|w| !w.ptr_eq(&me));
+                }
+
+                if !states.sqes.is_empty() {
+                    let (s1, s2) = states.sqes.as_slices();
+                    // TODO: transmute
+                    let s1_bytes = unsafe {
+                        core::slice::from_raw_parts(
+                            s1.as_ptr().cast::<u8>(),
+                            s1.len() * size_of::<Sqe>(),
+                        )
+                    };
+                    let s2_bytes = unsafe {
+                        core::slice::from_raw_parts(
+                            s2.as_ptr().cast::<u8>(),
+                            s2.len() * size_of::<Sqe>(),
+                        )
+                    };
+
+                    let mut copied = 0_usize;
+                    copied += buf.copy_common_bytes_from_slice(s1_bytes)?;
+
+                    if let Some(rest) = buf.advance(copied) {
+                        copied += rest.copy_common_bytes_from_slice(s2_bytes)?;
+                    }
+                    states.sqes.drain(..copied / size_of::<Sqe>());
+
+                    return Ok(copied);
+                }
+
+                if nonblock {
+                    return Err(Error::new(EAGAIN));
+                }
+                let context_lock = context::current();
+                let mut context = context_lock.write(inner_token.token());
+
+                if context::sigkill_pending(&context) {
+                    return Err(Error::new(EINTR));
+                }
+                // TODO: not obvious whether signal interruption should be handled here, since it
+                // does add some overhead and may not be that useful for schemes in practice?
+                if let Some((tctl, pctl, _)) = context.sigcontrol()
+                    && tctl.currently_pending_unblocked(pctl) != 0
+                {
+                    return Err(Error::new(EINTR));
+                }
+
+                if !states.waiters.iter().any(|w| w.ptr_eq(&Arc::downgrade(&context_lock))) {
+                    states.waiters.push(Arc::downgrade(&context_lock));
+                }
+
+                context.block("UserInner::read");
+            }
+
+            context::switch(token);
         }
     }
 
@@ -957,28 +1019,36 @@ impl UserInner {
     ) -> Result<()> {
         info!("REQUEST FMAP");
 
-        let tag = self.next_id(token)?;
         {
+            let uid_gid = current_uid_gid(token);
             let mut states = self.states.lock(token.token());
-            states[tag as usize] = State::Fmap(Arc::downgrade(&context::current()));
+            let (states, mut token) = states.token_split();
+
+            let tag = states
+                .states
+                .insert(State::Fmap(Arc::downgrade(&context::current())));
+
+            self.send_sqe(
+                states,
+                Sqe {
+                    opcode: Opcode::RequestMmap as u8,
+                    sqe_flags: SqeFlags::empty(),
+
+                    tag: tag as u32,
+                    args: {
+                        let mut args =
+                            [id as u64, flags.bits() as u64, required_page_count as u64].args();
+                        args[5] = uid_gid_hack_merge(uid_gid);
+                        args
+                    },
+
+                    caller: { context::current().read(token.token()).pid as u64 },
+                    ..Default::default()
+                },
+                &mut token.downgrade(),
+            )?;
         }
 
-        self.todo.send(
-            Sqe {
-                opcode: Opcode::RequestMmap as u8,
-                sqe_flags: SqeFlags::empty(),
-                tag,
-                args: {
-                    let mut args =
-                        [id as u64, flags.bits() as u64, required_page_count as u64].args();
-                    args[5] = uid_gid_hack_merge(current_uid_gid(token));
-                    args
-                },
-                caller: { context::current().read(token.token()).pid as u64 },
-                ..Default::default()
-            },
-            token,
-        );
         event::trigger(self.root_id, self.scheme_id.get(), EVENT_READ, token);
 
         Ok(())
@@ -1017,6 +1087,7 @@ impl UserInner {
                     match self
                         .states
                         .lock(token.token())
+                        .states
                         .get_mut(tag as usize)
                         .ok_or(Error::new(EINVAL))?
                     {
@@ -1065,7 +1136,7 @@ impl UserInner {
 
                 let context = {
                     let mut states = self.states.lock(token.token());
-                    match states.get_mut(tag as usize) {
+                    match states.states.get_mut(tag as usize) {
                         Some(o) => match mem::replace(o, State::Placeholder) {
                             // invalid state
                             State::Placeholder => {
@@ -1077,7 +1148,7 @@ impl UserInner {
                                 return Err(Error::new(EINVAL));
                             }
                             State::Fmap(context) => {
-                                states.remove(tag as usize);
+                                states.states.remove(tag as usize);
                                 context
                             }
                         },
@@ -1128,7 +1199,7 @@ impl UserInner {
         {
             let mut states_lock = self.states.lock(token.token());
             let (states, mut lock_token) = states_lock.token_split();
-            match states.get_mut(tag as usize) {
+            match states.states.get_mut(tag as usize) {
                 Some(o) => match mem::replace(o, State::Placeholder) {
                     // invalid state
                     State::Placeholder => return Err(Error::new(EBADFD)),
@@ -1190,7 +1261,7 @@ impl UserInner {
                                 }
                             }
                             _ => {
-                                states.remove(tag as usize);
+                                states.states.remove(tag as usize);
                             }
                         }
 
@@ -1218,7 +1289,7 @@ impl UserInner {
     pub fn fevent(&self, flags: EventFlags, token: &mut CleanLockToken) -> Result<EventFlags> {
         // TODO: Should the root scheme also suppress events if `flags` does not contain
         // `EVENT_READ`?
-        Ok(if self.todo.is_currently_empty(token) {
+        Ok(if self.states.lock(token.token()).sqes.is_empty() {
             EventFlags::empty()
         } else {
             EventFlags::EVENT_READ.intersection(flags)
@@ -1401,6 +1472,7 @@ impl UserInner {
         match self
             .states
             .lock(token.token())
+            .states
             .get_mut(request_id)
             .ok_or(Error::new(EINVAL))?
         {
@@ -1459,6 +1531,7 @@ impl UserInner {
         let descriptions = match self
             .states
             .lock(token.token())
+            .states
             .get_mut(request_id)
             .ok_or(Error::new(EINVAL))?
         {
@@ -1473,7 +1546,7 @@ impl UserInner {
     }
 
     pub fn into_drop(self, token: &mut CleanLockToken) {
-        self.todo.condition.into_drop(token);
+        // TODO?
     }
 }
 pub struct CaptureGuard<const READ: bool, const WRITE: bool> {
@@ -1599,9 +1672,7 @@ impl UserScheme {
         allow_direct_switch: bool,
         token: &mut CleanLockToken,
     ) -> Result<usize> {
-        let inner = self.inner.clone();
-
-        let mut address = inner.capture_user(slice, token)?;
+        let mut address = self.inner.capture_user(slice, token)?;
         let ctx = { context::current().read(token.token()).caller_ctx() };
 
         let mut sqe_flags = SqeFlags::empty();
@@ -1616,7 +1687,7 @@ impl UserScheme {
         let mut sqe = Sqe {
             opcode: opcode as u8,
             sqe_flags,
-            tag: inner.next_id(token)?,
+            tag: 0, // will be assigned
             caller: ctx.pid as u64,
             args: {
                 let mut args = [fds[0] as u64, address.base() as u64, address.len() as u64].args();
@@ -1636,7 +1707,10 @@ impl UserScheme {
             dst[..len].copy_from_slice(&metadata[..len]);
         }
 
-        match inner.call_inner(Vec::new(), sqe, address.span(), token, allow_direct_switch) {
+        match self
+            .inner
+            .call_inner(Vec::new(), sqe, address.span(), token, allow_direct_switch)
+        {
             Ok(Response::Regular(res, _, notify_on_detach)) => {
                 address.release(token)?;
                 on_response(notify_on_detach, token);
@@ -1772,64 +1846,6 @@ impl KernelScheme for UserScheme {
             .map(EventFlags::from_bits_truncate)
     }
 
-    fn flink(
-        &self,
-        file: usize,
-        path: &str,
-        ctx: CallerCtx,
-        token: &mut CleanLockToken,
-    ) -> Result<()> {
-        let mut address = self.inner.copy_and_capture_tail(path.as_bytes(), token)?;
-        match self.inner.call(
-            ctx,
-            Vec::new(),
-            Opcode::Flink,
-            [file, address.base(), address.len()],
-            address.span(),
-            token,
-            DEF_ALLOW_DIRECT_SWITCH,
-        ) {
-            Ok(res) => {
-                address.release(token)?;
-                res.into_regular()
-            }
-            Err(err) => {
-                let _ = address.release(token);
-                Err(err)
-            }
-        }?;
-        Ok(())
-    }
-
-    fn frename(
-        &self,
-        file: usize,
-        path: &str,
-        ctx: CallerCtx,
-        token: &mut CleanLockToken,
-    ) -> Result<()> {
-        let mut address = self.inner.copy_and_capture_tail(path.as_bytes(), token)?;
-        match self.inner.call(
-            ctx,
-            Vec::new(),
-            Opcode::Frename,
-            [file, address.base(), address.len()],
-            address.span(),
-            token,
-            DEF_ALLOW_DIRECT_SWITCH,
-        ) {
-            Ok(res) => {
-                address.release(token)?;
-                res.into_regular()
-            }
-            Err(err) => {
-                let _ = address.release(token);
-                Err(err)
-            }
-        }?;
-        Ok(())
-    }
-
     fn fsync(&self, file: usize, token: &mut CleanLockToken) -> Result<()> {
         let ctx = { context::current().read(token.token()).caller_ctx() };
         self.inner
@@ -1847,16 +1863,21 @@ impl KernelScheme for UserScheme {
     }
 
     fn close(&self, id: usize, token: &mut CleanLockToken) -> Result<()> {
-        self.inner.todo.send(
-            Sqe {
-                opcode: Opcode::CloseMsg as u8,
-                sqe_flags: SqeFlags::empty(),
-                args: [id as u64].args(),
-                caller: 0, // TODO?
-                ..Default::default()
-            },
-            token,
-        );
+        {
+            let mut states = self.inner.states.lock(token.token());
+            let (states, mut token) = states.token_split();
+            self.inner.send_sqe(
+                states,
+                Sqe {
+                    opcode: Opcode::CloseMsg as u8,
+                    sqe_flags: SqeFlags::empty(),
+                    args: [id as u64].args(),
+                    caller: 0, // TODO?
+                    ..Default::default()
+                },
+                &mut token.downgrade(),
+            )?;
+        }
 
         event::trigger(
             self.inner.root_id,
@@ -1870,16 +1891,23 @@ impl KernelScheme for UserScheme {
 
     fn detach(&self, id: usize, token: &mut CleanLockToken) -> Result<()> {
         let ctx = { context::current().read(token.token()).caller_ctx() };
-        self.inner.todo.send(
-            Sqe {
-                opcode: Opcode::Detach as u8,
-                sqe_flags: SqeFlags::empty(),
-                args: [id as u64].args(),
-                caller: ctx.pid as u64,
-                ..Default::default()
-            },
-            token,
-        );
+        {
+            let mut states = self.inner.states.lock(token.token());
+            let (states, mut token) = states.token_split();
+
+            self.inner.send_sqe(
+                states,
+                Sqe {
+                    opcode: Opcode::Detach as u8,
+                    sqe_flags: SqeFlags::empty(),
+                    args: [id as u64].args(),
+                    caller: ctx.pid as u64,
+                    ..Default::default()
+                },
+                &mut token.downgrade(),
+            )?;
+        }
+
         event::trigger(
             self.inner.root_id,
             self.inner.scheme_id.get(),

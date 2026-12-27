@@ -6,7 +6,7 @@ use crate::{
     sync::{CleanLockToken, LockToken, Mutex, MutexGuard, L0, L1},
     syscall::{
         data::TimeSpec,
-        flag::{CLOCK_MONOTONIC, CLOCK_REALTIME, EVENT_READ},
+        flag::{CLOCK_MONOTONIC, CLOCK_REALTIME},
     },
     time,
 };
@@ -16,7 +16,7 @@ struct Timeout {
     pub scheme_id: SchemeId,
     pub event_id: usize,
     pub clock: usize,
-    pub time: u128,
+    pub time_ns: u128,
     /// CPU that registered the timeout; its timer is programmed for the deadline (aarch64).
     pub owner: usize,
 }
@@ -38,7 +38,7 @@ pub fn register(
     scheme_id: SchemeId,
     event_id: usize,
     clock: usize,
-    time: TimeSpec,
+    time_ns: u128,
     token: &mut CleanLockToken,
 ) {
     let owner = crate::cpu_id().get() as usize;
@@ -48,12 +48,12 @@ pub fn register(
             scheme_id,
             event_id,
             clock,
-            time: time.to_nanos(),
+            time_ns,
             owner,
         });
     }
     #[cfg(target_arch = "aarch64")]
-    if let Some(mono) = monotonic_deadline(clock, time.to_nanos(), token) {
+    if let Some(mono) = monotonic_deadline(clock, time_ns, token) {
         crate::arch::device::generic_timer::note_deadline(mono);
     }
 }
@@ -79,8 +79,8 @@ pub fn next_deadline_for(cpu: usize, token: &mut CleanLockToken) -> u64 {
     let mut best = u64::MAX;
     for t in registry.iter().filter(|t| t.owner == cpu) {
         let mono = match t.clock {
-            CLOCK_MONOTONIC => t.time,
-            CLOCK_REALTIME => t.time.saturating_sub(start),
+            CLOCK_MONOTONIC => t.time_ns,
+            CLOCK_REALTIME => t.time_ns.saturating_sub(start),
             _ => continue,
         };
         best = best.min(crate::arch::device::generic_timer::ns_to_counts(mono));
@@ -98,11 +98,11 @@ pub fn trigger(token: &mut CleanLockToken) {
         let timeout = if i < registry.len() {
             let trigger = match registry[i].clock {
                 CLOCK_MONOTONIC => {
-                    let time = registry[i].time;
+                    let time = registry[i].time_ns;
                     mono >= time
                 }
                 CLOCK_REALTIME => {
-                    let time = registry[i].time;
+                    let time = registry[i].time_ns;
                     real >= time
                 }
                 clock => {
@@ -121,6 +121,6 @@ pub fn trigger(token: &mut CleanLockToken) {
             break;
         };
         drop(registry);
-        event::trigger(timeout.scheme_id, timeout.event_id, EVENT_READ, token);
+        crate::scheme::time::TimeScheme::on_timeout(timeout.event_id, token);
     }
 }
