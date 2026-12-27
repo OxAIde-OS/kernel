@@ -40,6 +40,9 @@ pub fn nanosleep(
         let context_lock = context::current();
         let context = context_lock.upgradeable_read(token.token());
 
+        if context::sigkill_pending(&context) {
+            return Err(Error::new(EINTR));
+        }
         if let Some((tctl, pctl, _)) = context.sigcontrol()
             && tctl.currently_pending_unblocked(pctl) != 0
         {

@@ -950,6 +950,9 @@ impl UserInner {
                 let context_lock = context::current();
                 let mut context = context_lock.write(inner_token.token());
 
+                if context::sigkill_pending(&context) {
+                    return Err(Error::new(EINTR));
+                }
                 // TODO: not obvious whether signal interruption should be handled here, since it
                 // does add some overhead and may not be that useful for schemes in practice?
                 if let Some((tctl, pctl, _)) = context.sigcontrol()

@@ -109,6 +109,9 @@ impl WaitCondition {
             let mut token = token.token();
             {
                 let context = current_context_ref.upgradeable_read(token.token());
+                if context::sigkill_pending(&context) {
+                    return false;
+                }
                 if let Some((control, pctl, _)) = context.sigcontrol()
                     && control.currently_pending_unblocked(pctl) != 0
                 {
