@@ -48,6 +48,8 @@ pub fn tick(token: &mut CleanLockToken) {
     let mut calls: Vec<(Arc<ContextLock>, u128)> = Vec::new();
     let mut tcowd: Vec<Arc<ContextLock>> = Vec::new();
     let mut tcowd_sum: u128 = 0;
+    // true if any tcowd context made progress within the last 5 s (idle workers must not trigger the dump)
+    let mut tcowd_fresh = false;
     // Unconditional compact per-context line for tcowd every 5 s (old-tracker#36): no trigger needed.
     let want_tcw = now > TCW_LAST.load(Ordering::Relaxed) as u128 + 5_000_000_000;
     if want_tcw {
@@ -94,10 +96,13 @@ pub fn tick(token: &mut CleanLockToken) {
                         e.1 = t;
                         e.2 = now;
                         e.3 += 1;
+                        tcowd_fresh = true;
                     }
                     Some(e) => {
                         if e.3 >= 3 && now > e.2 + 5_000_000_000 {
                             tcowd_sum = 1; // stuck: triggers the dump below
+                        } else if now <= e.2 + 5_000_000_000 {
+                            tcowd_fresh = true;
                         }
                     }
                     None => seen.push((p, t, now, 0)),
@@ -137,7 +142,7 @@ pub fn tick(token: &mut CleanLockToken) {
 
     // tcowd's main thread must run at least once a second: if none of its contexts used CPU for 5 s, dump
     // everything the scheduler knows about them (old-tracker#36).
-    if tcowd_sum == 1 && now > TCOWD_LAST_DUMP.load(Ordering::Relaxed) as u128 + 20_000_000_000 {
+    if tcowd_sum == 1 && !tcowd_fresh && now > TCOWD_LAST_DUMP.load(Ordering::Relaxed) as u128 + 20_000_000_000 {
         TCOWD_LAST_DUMP.store(now as u64, Ordering::Relaxed);
         dump_tcowd(now, &tcowd, token);
     }
