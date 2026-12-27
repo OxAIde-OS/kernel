@@ -910,6 +910,13 @@ impl UserInner {
                 let mut states = self.states.lock(token.token());
                 let (states, mut inner_token) = states.token_split();
 
+                // Not a waiter any more (woken by a signal or an SQE): a stale entry would later
+                // unblock this context while it sleeps on something else.
+                {
+                    let me = Arc::downgrade(&context::current());
+                    states.waiters.retain(|w| !w.ptr_eq(&me));
+                }
+
                 if !states.sqes.is_empty() {
                     let (s1, s2) = states.sqes.as_slices();
                     // TODO: transmute
