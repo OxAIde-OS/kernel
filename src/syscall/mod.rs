@@ -177,6 +177,32 @@ pub fn syscall(
 
             SYS_CLOSE => close(fd, token).map(|()| 0),
             SYS_CALL => {
+                // TODO: remove soon
+                if e & (1 << 17) != 0 {
+                    let flags =
+                        CallFlags::from_bits(e & !0xff & !(1 << 17)).ok_or(Error::new(EINVAL))?;
+                    warn_old_abi("SYS_CALL flags (bit 17)", token);
+                    if g / core::mem::size_of::<usize>() > 16 {
+                        return Err(Error::new(EINVAL));
+                    };
+                    let mut fds = [0_usize; 16];
+                    let fds_slice = UserSlice::ro(b, g)?;
+
+                    // TODO: bytemuck/plain
+                    let copied = fds_slice.copy_common_bytes_to_slice(unsafe {
+                        core::slice::from_raw_parts_mut(
+                            fds.as_mut_ptr().cast(),
+                            fds.len() * core::mem::size_of::<usize>(),
+                        )
+                    })?;
+                    return call(
+                        &fds[..copied / core::mem::size_of::<usize>()],
+                        UserSlice::rw(c, d)?,
+                        flags,
+                        UserSlice::ro(f, (e & 0xff) * 8)?,
+                        token,
+                    );
+                }
                 let flags = CallFlags::from_bits(e & !0xff).ok_or(Error::new(EINVAL))?;
                 if flags.contains(CallFlags::MULTIPLE_FDS2) {
                     let mut fds = [0_usize; 16];
@@ -208,6 +234,19 @@ pub fn syscall(
                         token,
                     )
                 }
+            }
+            // TODO: remove soon
+            SYS_OPENAT_INTO => {
+                warn_old_abi("SYS_OPENAT_INTO", token);
+                openat_into(
+                    fd,
+                    UserSlice::ro(c, d)?,
+                    e,
+                    f as _,
+                    FileHandle::from(g),
+                    token,
+                )
+                .map(FileHandle::into)
             }
             SYS_OPENAT_INTO2 => openat_into(
                 fd,
@@ -258,4 +297,29 @@ pub fn syscall(
 
     // errormux turns Result<usize> into -errno
     Error::mux(result)
+}
+
+
+/// Temporary compat (OxAIde-OS/kernel#25): upstream removed the old SYS_CALL flag-bit-17 and
+/// SYS_OPENAT_INTO encodings. Something in our stable initfs/rootfs still emits them (kernel without
+/// the shim lost xhcid interrupts on the SP3). Name each offending context once so it can be rebuilt.
+fn warn_old_abi(what: &str, token: &mut CleanLockToken) {
+    use core::sync::atomic::{AtomicUsize, Ordering};
+    static SEEN: spin::Mutex<alloc::vec::Vec<(usize, &'static str)>> =
+        spin::Mutex::new(alloc::vec::Vec::new());
+    static COUNT: AtomicUsize = AtomicUsize::new(0);
+    COUNT.fetch_add(1, Ordering::Relaxed);
+    let (pid, name) = {
+        let ctx = crate::context::current();
+        let g = ctx.read(token.token());
+        (g.pid, alloc::string::String::from(g.name.as_str()))
+    };
+    let mut seen = SEEN.lock();
+    let tag: &'static str = if what.starts_with("SYS_CALL") { "call" } else { "openat" };
+    if seen.iter().any(|e| e.0 == pid && e.1 == tag) || seen.len() >= 64 {
+        return;
+    }
+    seen.push((pid, tag));
+    drop(seen);
+    warn!("OLDABI: pid {pid} '{name}' uses old {what}; rebuild it against the current syscall crate");
 }
