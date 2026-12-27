@@ -339,17 +339,6 @@ impl UserInner {
         }
     }
 
-    fn next_id(&self, token: &mut CleanLockToken) -> Result<u32> {
-        let idx = {
-            let mut states = self.states.lock(token.token());
-            states.insert(State::Placeholder)
-        };
-
-        // TODO: implement blocking?
-        u32::try_from(idx).map_err(|_| Error::new(EAGAIN))
-    }
-
-
     fn call(
         &self,
         ctx: CallerCtx,
