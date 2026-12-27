@@ -56,10 +56,6 @@ pub struct UserInner {
     context: Weak<ContextLock>,
     states: Mutex<L1, States>,
 
-    /// wake_diag: [requests queued, responses posted, last response tag, last response changed the caller's status,
-    /// last response time]
-    #[cfg(feature = "wake_diag")]
-    diag: [core::sync::atomic::AtomicU64; 5],
     /// The scheme's socket was closed (its daemon exited): calls fail with
     /// ENODEV instead of waiting for a response that will never come.
     dead: core::sync::atomic::AtomicBool,
@@ -186,9 +182,33 @@ impl ParsedCqe {
 // TODO: measure 2nd-order impacts such as e.g. cache usage, with perf counters
 // TODO: Add kernel statistics measuring the percentage of UserScheme calls where direct switching
 // was possible. The same should also be done for direct-switch-back.
-const DEF_ALLOW_DIRECT_SWITCH: bool = !cfg!(feature = "no_direct_switch");
+const DEF_ALLOW_DIRECT_SWITCH: bool = true;
 
 static DEBUG_INNERS: spin::Mutex<Vec<Weak<UserInner>>> = spin::Mutex::new(Vec::new());
+
+/// Responses stored while the caller could NOT be woken (unblock_context returned false: the caller was not
+/// Blocked at that moment). Removed again when the caller claims the response; what stays is a response nobody
+/// picked up, with the caller's state at the time (old-tracker#36: procmgr responded-unclaimed grows).
+static UNWOKEN: spin::Mutex<Vec<(usize, u32, alloc::string::String)>> = spin::Mutex::new(Vec::new());
+static UNWOKEN_N: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+fn unwoken_add(scheme: usize, tag: u32, info: alloc::string::String) {
+    let mut v = UNWOKEN.lock();
+    if v.len() >= 64 {
+        v.remove(0);
+    }
+    v.push((scheme, tag, info));
+    UNWOKEN_N.store(v.len(), core::sync::atomic::Ordering::Relaxed);
+}
+
+fn unwoken_claim(scheme: usize, tag: u32) {
+    if UNWOKEN_N.load(core::sync::atomic::Ordering::Relaxed) == 0 {
+        return;
+    }
+    let mut v = UNWOKEN.lock();
+    v.retain(|e| !(e.0 == scheme && e.1 == tag));
+    UNWOKEN_N.store(v.len(), core::sync::atomic::Ordering::Relaxed);
+}
 
 pub fn register_debug(inner: &Arc<UserInner>) {
     let mut v = DEBUG_INNERS.lock();
@@ -200,6 +220,9 @@ pub fn register_debug(inner: &Arc<UserInner>) {
 /// its queue unread, and how many callers wait for a response. A caller waiting while the handler idles
 /// shows whether the request is still queued (reader not woken) or was taken and never answered.
 pub fn debug_dump(token: &mut CleanLockToken) {
+    for (scheme, tag, info) in UNWOKEN.lock().iter() {
+        println!("  UNWOKEN response scheme {} tag {}: {}", scheme, tag, info);
+    }
     let list: Vec<Arc<UserInner>> = DEBUG_INNERS.lock().iter().filter_map(|w| w.upgrade()).collect();
     for u in list {
         let todo: Option<usize> = u.states.try_lock(token.token()).map(|g| g.sqes.len());
@@ -264,50 +287,6 @@ impl UserInner {
                 waiters: Vec::new(),
             }),
             dead: core::sync::atomic::AtomicBool::new(false),
-        }
-    }
-
-    /// wake_diag: one line of counters, the todo queue length and every pending/answered request.
-    #[cfg(feature = "wake_diag")]
-    pub fn diag_dump(&self, out: &mut alloc::string::String, token: &mut CleanLockToken) {
-        use core::fmt::Write;
-        use core::sync::atomic::Ordering::Relaxed;
-        let now = crate::context::wake_diag::now_ns();
-        let (hid, hname) = match self.context.upgrade() {
-            Some(c) => match c.try_read(token.token()) {
-                Some(g) => (g.debug_id, alloc::string::String::from(g.name.as_str())),
-                None => (0, alloc::string::String::from("<locked>")),
-            },
-            None => (0, alloc::string::String::from("<gone>")),
-        };
-        let last_t = self.diag[4].load(Relaxed);
-        let _ = writeln!(
-            out,
-            "SCHEME {} handler={}({}) reqs={} resps={} last_resp_tag={} last_resp_changed={} last_resp_ago_ms={} todo_empty={}",
-            self.scheme_id.get(),
-            hid,
-            hname,
-            self.diag[0].load(Relaxed),
-            self.diag[1].load(Relaxed),
-            self.diag[2].load(Relaxed),
-            self.diag[3].load(Relaxed),
-            if last_t == 0 { -1 } else { (now.saturating_sub(last_t) / 1_000_000) as i64 },
-            self.todo.is_currently_empty(token),
-        );
-        let mut states_lock = self.states.lock(token.token());
-        let (states, mut lt) = states_lock.token_split();
-        for (tag, st) in states.iter() {
-            let (kind, ctx) = match st {
-                State::Waiting { context, canceling, .. } => (if *canceling { "WAIT-canceling" } else { "WAIT" }, Some(context)),
-                State::Responded(_) => ("RESPONDED", None),
-                State::Fmap(c) => ("FMAP", Some(c)),
-                State::Placeholder => ("placeholder", None),
-            };
-            let cid = ctx.and_then(|c| c.upgrade()).map(|c| match c.try_read(lt.token()) {
-                Some(g) => (g.debug_id as i64, g.status.is_runnable()),
-                None => (-2, false),
-            });
-            let _ = writeln!(out, "  req tag={} {} caller={:?}", tag, kind, cid);
         }
     }
 
@@ -655,9 +634,9 @@ impl UserInner {
                 src: None,
                 dst: None,
             },
-            // Exactly the one page mapped above. (It used to be derived from `len`: an empty tail, e.g. the empty
-            // path of dup(fd, ""), gave an empty span, so release never unmapped the pinned page and the grant
-            // leaked in the scheme daemon's address space, old-tracker#27.)
+            // Exactly one page was mapped above, whatever `len` is. Deriving the span from `len`
+            // gave an empty span for an empty buf (e.g. openat with an empty path), so the page
+            // was never unmapped: one leaked pinned grant per call in the scheme's address space.
             span: PageSpan::new(dst_page, 1),
             addrsp: Some(dst_addr_space),
         })
@@ -711,10 +690,7 @@ impl UserInner {
                         // Will bail below this code
                         Arc::clone(&cur_space_lock)
                     } else {
-                        let g = ctx.read(token.token());
-                        #[cfg(feature = "ctx_diag")]
-                        ctx_diag_check(&ctx, &g);
-                        Arc::clone(g.addr_space()?)
+                        Arc::clone(ctx.read(token.token()).addr_space()?)
                     }
                 }
                 None => return Err(Error::new(ESRCH)),
@@ -1176,12 +1152,7 @@ impl UserInner {
                         context.status = Status::Runnable;
                         wake = (true, context.cpu_id);
                     }
-                    // Hold a reference until the client has mapped the frame: the scheme daemon may unmap (and so
-                    // free) the page while the client is still being woken (old-tracker#24).
-                    let fmap_frame = Frame::containing(frame);
-                    context.fmap_ret_ref = crate::memory::get_page_info(fmap_frame)
-                        .is_some_and(|info| info.add_ref(crate::memory::RefKind::Shared).is_ok());
-                    context.fmap_ret = Some(fmap_frame);
+                    context.fmap_ret = Some(Frame::containing(frame));
                 }
                 if wake.0 {
                     wakeup_context(&context_lock, wake.1, &mut token.downgrade());
@@ -1249,15 +1220,16 @@ impl UserInner {
                         match context.upgrade() {
                             Some(context) => {
                                 *o = State::Responded(response);
-                                #[allow(unused_variables)]
-                                let diag_changed = unblock_context(&context, &mut lock_token.token().downgrade());
-                                #[cfg(feature = "wake_diag")]
-                                {
-                                    use core::sync::atomic::Ordering::Relaxed;
-                                    self.diag[1].fetch_add(1, Relaxed);
-                                    self.diag[2].store(tag as u64, Relaxed);
-                                    self.diag[3].store(diag_changed as u64, Relaxed);
-                                    self.diag[4].store(crate::context::wake_diag::now_ns(), Relaxed);
+                                if !unblock_context(&context, &mut lock_token.token().downgrade()) {
+                                    let info = match context.try_read(lock_token.token()) {
+                                        Some(g) => alloc::format!(
+                                            "caller ctx {} pid {} '{}' status {:?} reason '{}' running {} cpu {:?} sched {}",
+                                            g.debug_id, g.pid, g.name.as_str().chars().take(24).collect::<alloc::string::String>(),
+                                            g.status, g.status_reason, g.running, g.cpu_id, g.currently_scheduled
+                                        ),
+                                        None => alloc::string::String::from("caller locked"),
+                                    };
+                                    unwoken_add(self.scheme_id.get(), tag, info);
                                 }
                             }
                             _ => {
@@ -2326,33 +2298,4 @@ fn current_uid_gid(token: &mut CleanLockToken) -> [u32; 2] {
     let ctx = context::current();
     let p = &ctx.read(token.token());
     [p.euid, p.egid]
-}
-
-/// Debug check (feature ctx_diag): the daemon Context's addr_space must be null or a sane kernel
-/// heap pointer. On a bad value dump the Context's raw words (lock-free) and stop.
-#[cfg(feature = "ctx_diag")]
-fn ctx_diag_check(ctx: &Arc<ContextLock>, g: &crate::context::Context) {
-    let base = g as *const crate::context::Context as usize;
-    let raw = unsafe { core::ptr::read(&g.addr_space as *const _ as *const usize) };
-    let heap = crate::kernel_heap_offset();
-    let ok = raw == 0 || (raw & 7 == 0 && raw >= heap && raw < heap + (1usize << 30));
-    if ok {
-        return;
-    }
-    use crate::arch::device::serial::raw_print;
-    raw_print(format_args!(
-        "CTXDIAG bad addr_space={:#x} ctx={:#x} g={:#x} strong={} weak={} size={:#x}\n",
-        raw, Arc::as_ptr(ctx) as usize, base, Arc::strong_count(ctx), Arc::weak_count(ctx),
-        core::mem::size_of::<crate::context::Context>()
-    ));
-    let off = &g.addr_space as *const _ as usize - base;
-    raw_print(format_args!("CTXDIAG addr_space offset {:#x} cpu={} pid-ish name={}\n", off, crate::cpu_id(), g.name.as_str()));
-    let words = core::mem::size_of::<crate::context::Context>() / 8;
-    let mut i = 0;
-    while i < words {
-        let w = unsafe { core::ptr::read((base + i * 8) as *const usize) };
-        raw_print(format_args!("{:#x}:{:016x}\n", i * 8, w));
-        i += 1;
-    }
-    panic!("CTXDIAG corrupt Context");
 }
