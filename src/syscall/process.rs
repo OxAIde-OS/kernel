@@ -64,6 +64,7 @@ pub fn exit_context(
 
     // Files must be closed while context is valid so that messages can be passed
     close_files.force_close_all(token);
+    crate::context::file::run_pending_closes(token);
     if let Some(addrspace) = addrspace_opt {
         addrspace.into_drop(token);
     }
@@ -301,6 +302,7 @@ fn insert_fd(scheme_ref: KernelSchemeRef, number: usize, token: &mut CleanLockTo
                     offset: 0,
                     flags: (O_CREAT | O_RDWR) as u32,
                     internal_flags: InternalFlags::empty(),
+                    closed: false,
                 })),
             },
             &mut token,

@@ -317,6 +317,7 @@ impl KernelScheme for SchemeList {
                     flags: params.flags as u32,
                     internal_flags: InternalFlags::from_extra0(params.internal_flags)
                         .ok_or(Error::new(EINVAL))?,
+                    closed: false,
                 },
             )))));
         }
