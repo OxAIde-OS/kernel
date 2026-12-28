@@ -5,7 +5,7 @@ use crate::{
 };
 use alloc::{boxed::Box, vec::Vec};
 use fdt::properties::{
-    interrupts::{InterruptCells, InterruptSpecifier, Interrupts},
+    interrupts::{ExtendedInterrupts, InterruptCells, InterruptSpecifier},
     Compatible, PHandle,
 };
 use syscall::{Error, Result, EINVAL};
@@ -134,68 +134,37 @@ impl IrqChipList {
                     }
                 }
 
-                // Plain `interrupts`: the parent resolved per the DT spec (see
-                // `interrupt_parent_info`); the crate's parser panicked when the
-                // parent is inherited. A controller whose parent is itself (the
-                // GIC with its maintenance interrupt) is a root: no parent link.
-                if node.raw_property("interrupts").is_some() {
-                    if let Some((parent_phandle, cells)) = super::interrupt_parent_info(&node)
-                        && parent_phandle != phandle
-                    {
-                        debug!("interrupt-parent = 0x{:08x}", parent_phandle.as_u32());
-                        let mut idx = 0;
-                        while let Some(parent_interrupt) = super::legacy_interrupt(&node, cells, idx) {
-                            debug!("{:?}, ", parent_interrupt);
+                if let Some(interrupts) = node.property::<ExtendedInterrupts>() {
+                    for interrupt in interrupts.iter() {
+                        if let Some(parent_phandle) =
+                            interrupt.interrupt_parent().property::<PHandle>()
+                            && let Some(parent_interrupt) =
+                                IrqCell::from_interrupt_specifier(interrupt.interrupt_specifier())
+                        {
                             item.parents.push(IrqConnection {
                                 parent_phandle,
                                 parent: 0,
                                 parent_interrupt: gate_interrupt_address(parent_interrupt),
                             });
-                            idx += 1;
                         }
                     }
-                } else if let Some(interrupts) = node.property::<Interrupts>() {
-                    match interrupts {
-                        Interrupts::Legacy(interrupts) => {
-                            let parent_phandle =
-                                interrupts.interrupt_parent().property::<PHandle>().unwrap();
-                            debug!("interrupt-parent = 0x{:08x}", parent_phandle.as_u32());
-                            debug!("interrupts begin:");
-                            for interrupt in interrupts.iter() {
-                                if let Some(parent_interrupt) =
-                                    IrqCell::from_interrupt_specifier(interrupt)
-                                {
-                                    debug!("{:?}, ", parent_interrupt);
-                                    item.parents.push(IrqConnection {
-                                        parent_phandle,
-                                        parent: 0,
-                                        parent_interrupt: gate_interrupt_address(parent_interrupt),
-                                    });
-                                }
-                            }
-                            debug!("interrupts end");
-                        }
-                        Interrupts::Extended(interrupts) => {
-                            for interrupt in interrupts.iter() {
-                                if let Some(parent_phandle) =
-                                    interrupt.interrupt_parent().property::<PHandle>()
-                                    && let Some(parent_interrupt) =
-                                        IrqCell::from_interrupt_specifier(
-                                            interrupt.interrupt_specifier(),
-                                        )
-                                {
-                                    debug!("{:?}, ", parent_interrupt);
-                                    item.parents.push(IrqConnection {
-                                        parent_phandle,
-                                        parent: 0,
-                                        parent_interrupt: gate_interrupt_address(parent_interrupt),
-                                    });
-                                }
-                            }
-                        }
+                } else if let Some((parent_phandle, interrupts)) =
+                    super::legacy_interrupts(fdt, node)
+                {
+                    for interrupt in interrupts {
+                        item.parents.push(IrqConnection {
+                            parent_phandle,
+                            parent: 0,
+                            parent_interrupt: gate_interrupt_address(interrupt),
+                        });
                     }
                 }
 
+                // A root GIC can describe its own virtualization-maintenance
+                // PPI in `interrupts`. The inherited interrupt-parent then
+                // points back to itself, not to an upstream controller.
+                item.parents
+                    .retain(|parent| parent.parent_phandle != phandle);
                 self.chips.push(item);
             }
         }
