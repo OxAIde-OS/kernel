@@ -317,6 +317,7 @@ impl KernelScheme for SchemeList {
                     flags: params.flags as u32,
                     internal_flags: InternalFlags::from_extra0(params.internal_flags)
                         .ok_or(Error::new(EINVAL))?,
+                    closed: false,
                 },
             )))));
         }
@@ -723,24 +724,6 @@ pub trait KernelScheme: Send + Sync + 'static {
         token: &mut CleanLockToken,
     ) -> Result<EventFlags> {
         Ok(EventFlags::empty())
-    }
-    fn flink(
-        &self,
-        id: usize,
-        new_path: &str,
-        caller_ctx: CallerCtx,
-        token: &mut CleanLockToken,
-    ) -> Result<()> {
-        Err(Error::new(EBADF))
-    }
-    fn frename(
-        &self,
-        id: usize,
-        new_path: &str,
-        caller_ctx: CallerCtx,
-        token: &mut CleanLockToken,
-    ) -> Result<()> {
-        Err(Error::new(EBADF))
     }
     fn fcntl(
         &self,

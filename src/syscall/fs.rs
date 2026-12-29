@@ -108,6 +108,7 @@ pub fn openat_into(
                     scheme_ref: scheme.downgrade(),
                     number,
                     flags: flags as u32,
+                    closed: false,
                 })))
             }
             OpenResult::External(desc) => desc,
@@ -160,6 +161,7 @@ fn duplicate_file(
             scheme_ref: scheme.downgrade(),
             number,
             flags,
+            closed: false,
         }))),
         OpenResult::External(desc) => desc,
     };

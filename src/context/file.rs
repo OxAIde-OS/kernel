@@ -68,6 +68,10 @@ pub struct FileDescription {
     /// The flags passed to open or fcntl(SETFL)
     pub flags: u32,
     pub internal_flags: InternalFlags,
+    /// Set once the scheme was told to close this description (try_close). A description dropped
+    /// without it (its last Arc went away inside a dropped fd table or a syscall's clone) is closed
+    /// later through PENDING_CLOSES, otherwise the scheme's handle (and what it pins) leaks.
+    pub closed: bool,
 }
 bitflags! {
     #[derive(Clone, Copy, Debug)]
@@ -116,7 +120,8 @@ pub struct FileDescriptor {
 impl FileDescription {
     /// Try closing a file, although at this point the description will be destroyed anyway, if
     /// doing so fails.
-    pub fn try_close(self, token: &mut CleanLockToken) -> Result<()> {
+    pub fn try_close(mut self, token: &mut CleanLockToken) -> Result<()> {
+        self.closed = true;
         let scheme = self.scheme_ref.upgrade()?;
         event::unregister_file(scheme.scheme_id(), self.number, token);
 
@@ -136,23 +141,52 @@ impl FileDescriptor {
             }
         }
 
-        if let Some(file) = Arc::into_inner(self.description).map(RwLock::into_inner) {
-            file.try_close(token)?;
-        }
-
-        Ok(())
+        let res = if let Some(file) = Arc::into_inner(self.description).map(RwLock::into_inner) {
+            file.try_close(token)
+        } else {
+            Ok(())
+        };
+        run_pending_closes(token);
+        res
     }
 }
 
 /// ctx_leak: live FileDescription objects (counted when created by open/dup, decremented on Drop).
 #[cfg(feature = "ctx_leak")]
 pub static FD_LIVE: core::sync::atomic::AtomicIsize = core::sync::atomic::AtomicIsize::new(0);
-#[cfg(feature = "ctx_leak")]
 impl Drop for FileDescription {
     fn drop(&mut self) {
+        #[cfg(feature = "ctx_leak")]
         FD_LIVE.fetch_sub(1, core::sync::atomic::Ordering::Relaxed);
+        if !self.closed {
+            PENDING_CLOSES
+                .lock()
+                .push((self.scheme_ref.clone(), self.number));
+        }
     }
 }
+
+/// Descriptions whose last reference was dropped without scheme.close() (see `closed`).
+static PENDING_CLOSES: spin::Mutex<alloc::vec::Vec<(KernelSchemeRef, usize)>> =
+    spin::Mutex::new(alloc::vec::Vec::new());
+
+/// Tell the schemes about descriptions that were dropped without being closed. Called from
+/// process exit and fd close, where a token is at hand and no scheme lock is held.
+pub fn run_pending_closes(token: &mut CleanLockToken) {
+    loop {
+        let batch = core::mem::take(&mut *PENDING_CLOSES.lock());
+        if batch.is_empty() {
+            return;
+        }
+        for (scheme_ref, number) in batch {
+            if let Ok(scheme) = scheme_ref.upgrade() {
+                event::unregister_file(scheme.scheme_id(), number, token);
+                let _ = scheme.close(number, token);
+            }
+        }
+    }
+}
+
 #[cfg(feature = "ctx_leak")]
 pub static ALL_DESCS: spin::Mutex<alloc::vec::Vec<alloc::sync::Weak<LockedFileDescription>>> =
     spin::Mutex::new(alloc::vec::Vec::new());
