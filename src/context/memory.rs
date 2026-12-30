@@ -272,7 +272,25 @@ impl AddrSpaceWrapper {
                     &mut NopFlusher,
                     false,
                 )?,
-                Provider::FmapBorrowed { .. } => continue,
+                // A private file mapping: the child gets a copy-on-write view of the parent's pages. A
+                // mapping that cannot be written is simply shared read-only (no copying at fork).
+                Provider::FmapBorrowed { private: true, .. } => Grant::copy_mappings(
+                    grant_base,
+                    grant_base,
+                    grant_info.page_count,
+                    grant_info.flags,
+                    this_mapper,
+                    &mut new.inner.get_mut().table.utable,
+                    &mut this_flusher,
+                    &mut NopFlusher,
+                    if grant_info.flags.has_write() {
+                        CopyMappingsMode::Owned { cow_file_ref: None }
+                    } else {
+                        CopyMappingsMode::Borrowed
+                    },
+                )?,
+                // MAP_SHARED file mappings are re-created by userspace (relibc fork).
+                Provider::FmapBorrowed { private: false, .. } => continue,
             };
 
             new.inner.get_mut().grants.insert(new_grant);
@@ -1295,6 +1313,10 @@ pub enum Provider {
     FmapBorrowed {
         file_ref: GrantFileRef,
         pin_refcount: usize,
+        /// The mapping was created MAP_PRIVATE (MmapMode::Cow): its pages are copy-on-write, a
+        /// fork child must get its own copy-on-write view, and nothing is written back to the
+        /// file (OxAIde-OS/kernel#30).
+        private: bool,
     },
 }
 
@@ -1549,6 +1571,7 @@ impl Grant {
         mapper: &mut PageMapper,
         flusher: &mut Flusher,
     ) -> Result<Self> {
+        let private = matches!(src.as_ref().map(|s| &s.mode), Some(MmapMode::Cow));
         if let Some(src) = src {
             let mut guard = src.addr_space_guard;
             let mut src_addrspace = &mut *guard;
@@ -1661,6 +1684,7 @@ impl Grant {
                 provider: Provider::FmapBorrowed {
                     file_ref,
                     pin_refcount: 0,
+                    private,
                 },
             },
         })
@@ -2062,7 +2086,7 @@ impl Grant {
             Provider::AllocatedShared { .. } => None,
             Provider::External { .. } => None,
             Provider::PhysBorrowed { .. } => None,
-            Provider::FmapBorrowed { .. } => Some(true),
+            Provider::FmapBorrowed { private, .. } => Some(!private),
         };
 
         if is_phys_contiguous {
@@ -2192,9 +2216,14 @@ impl Grant {
                         is_pinned_userscheme_borrow: false,
                     },
                     Provider::PhysBorrowed { base } => Provider::PhysBorrowed { base },
-                    Provider::FmapBorrowed { ref file_ref, .. } => Provider::FmapBorrowed {
+                    Provider::FmapBorrowed {
+                        ref file_ref,
+                        private,
+                        ..
+                    } => Provider::FmapBorrowed {
                         file_ref: file_ref.clone(),
                         pin_refcount: 0,
+                        private,
                     },
                 },
             },
@@ -2257,12 +2286,17 @@ impl Grant {
                     Provider::PhysBorrowed { base } => Provider::PhysBorrowed {
                         base: base.next_by(this_span.count),
                     },
-                    Provider::FmapBorrowed { ref file_ref, .. } => Provider::FmapBorrowed {
+                    Provider::FmapBorrowed {
+                        ref file_ref,
+                        private,
+                        ..
+                    } => Provider::FmapBorrowed {
                         file_ref: GrantFileRef {
                             base_offset: file_ref.base_offset + this_span.count * PAGE_SIZE,
                             description: Arc::clone(&file_ref.description),
                         },
                         pin_refcount: 0,
+                        private,
                     },
                 },
             },
@@ -2387,8 +2421,11 @@ impl GrantInfo {
             Provider::PhysBorrowed { .. } => {
                 flags |= GrantFlags::GRANT_SHARED | GrantFlags::GRANT_PHYS;
             }
-            Provider::FmapBorrowed { .. } => {
-                flags |= GrantFlags::GRANT_SHARED | GrantFlags::GRANT_SCHEME;
+            Provider::FmapBorrowed { private, .. } => {
+                // !GRANT_SHARED is "private": relibc's fork leaves it alone and try_clone gives the
+                // child its own copy-on-write view (OxAIde-OS/kernel#30).
+                flags.set(GrantFlags::GRANT_SHARED, !private);
+                flags |= GrantFlags::GRANT_SCHEME;
             }
         }
 
