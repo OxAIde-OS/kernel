@@ -2733,6 +2733,26 @@ impl<'a> PageFaultCtx<'a> {
                 drop(addr_space);
                 return self.correct_external(&foreign_address_space, token);
             }
+            // Store to a page of a MAP_PRIVATE file mapping that is already present (borrow_fmap maps
+            // such pages eagerly and read-only, sharing the scheme's frame): give this address space
+            // its own copy. Without this arm the fault goes to correct_fmap_borrowed, which sends an
+            // on-demand RequestMmap that schemes (redoxfs) do not answer, so the writer blocks forever
+            // (OxAIde-OS/kernel#29). A MAP_SHARED mapping is mapped writable from the start, so it
+            // never gets here. The frame's refcount is Shared, so allows_writable() cannot be used:
+            // cow() itself decides (copy unless this is the only reference).
+            Provider::FmapBorrowed { .. }
+                if self.access == AccessMode::Write
+                    && matches!(faulting_pageinfo_opt, Some((_, Some(_)))) =>
+            {
+                let Some((frame, Some(info))) = faulting_pageinfo_opt else {
+                    unreachable!("guard checked the page has a frame and a PageInfo");
+                };
+                let result = cow(frame, info, RefKind::Cow)?;
+                if let Some(old_frame) = result.old_frame {
+                    flusher.queue(old_frame, None, TlbShootdownActions::FREE);
+                }
+                result.new_frame
+            }
             Provider::FmapBorrowed { ref file_ref, .. } => {
                 let file_ref = file_ref.clone();
                 let flags = map_flags(grant_flags);
